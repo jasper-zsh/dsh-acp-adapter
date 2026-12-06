@@ -27,6 +27,17 @@ export class AcpHostSettlementError extends Error {
   }
 }
 
+/** Connection-scoped naming for the loopback bridge. */
+export interface AcpMcpLeaseNaming {
+  /** Server name the Agent will see; pinned before start when delivery writes it to disk. */
+  readonly serverName?: string
+}
+
+export interface AcpMcpHttpEndpoint {
+  readonly name: string
+  readonly url: string
+}
+
 /** A host capability scoped to one ACP connection and its active prompt. */
 export interface AcpMcpLease {
   readonly signal: AbortSignal
@@ -34,6 +45,12 @@ export interface AcpMcpLease {
   readonly diagnosticLeaseId?: string
   readonly instructions?: string
   readonly servers: readonly acp.McpServer[]
+  /** Loopback Streamable HTTP endpoint for agents receiving MCP via config directory. */
+  readonly httpEndpoint?: AcpMcpHttpEndpoint
+  /** Refresh negotiated peer capabilities when the lease was created before initialize. */
+  updateCapabilities?(capabilities: acp.AgentCapabilities | undefined): void
+  /** Resolve once the bridge has answered its first `tools/list` request. */
+  waitForInitialDiscovery?(signal?: AbortSignal): Promise<void>
   /** A withdrawn directory must be rebuilt between prompts, even if the same names return. */
   needsRefresh?(): boolean
   /** Host-only evidence callback for a successful native teammate report in this prompt. */

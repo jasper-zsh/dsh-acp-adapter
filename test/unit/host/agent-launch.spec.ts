@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AcpAgentId, AcpStubAgentConfig } from '../../../src/contract/agent-config.ts'
 import { prepareAgentLaunch } from '../../../src/host/composition/agent-launch.ts'
@@ -30,8 +33,20 @@ const config = (env: Record<string, string> = {}): AcpStubAgentConfig => ({
   runtime: 'codex',
   env,
 })
-const prepare = (profile: AcpStubAgentConfig, runtime: AcpAgentId | undefined = 'codex') =>
-  prepareAgentLaunch(runtime, profile)
+const isolatedHomes: string[] = []
+afterEach(async () => {
+  for (const dir of isolatedHomes.splice(0).reverse()) await rm(dir, { recursive: true, force: true })
+})
+// Antigravity always receives its MCP bridge through an isolated config home.
+const prepare = async (profile: AcpStubAgentConfig, runtime: AcpAgentId | undefined = 'codex') => {
+  if (runtime !== 'antigravity') return prepareAgentLaunch(runtime, profile)
+  const isolatedHome = await mkdtemp(join(tmpdir(), 'dsh-agent-launch-env-'))
+  isolatedHomes.push(isolatedHome)
+  return prepareAgentLaunch(runtime, profile, undefined, {
+    endpoint: { name: 'dsh', url: 'http://127.0.0.1:41234/bridge' },
+    resolveHomeDir: async () => isolatedHome,
+  })
+}
 
 describe('session HTTP MCP loopback routing', () => {
   it.each(['codex', 'devin'] as const)(
@@ -232,5 +247,61 @@ describe('Antigravity local harness routing', () => {
     expect((await prepare(profile, 'antigravity')).env).toEqual(profile.env)
     const generic = await prepareAgentLaunch(undefined, profile)
     expect(generic.env).toEqual(profile.env)
+  })
+
+  it('delivers the Antigravity MCP bridge through spawnPlan --gemini-dir without mutating profile identity', async () => {
+    const isolatedHome = await mkdtemp(join(tmpdir(), 'dsh-agent-launch-agy-'))
+    try {
+      const profile: AcpStubAgentConfig = {
+        name: 'Official Antigravity',
+        command: 'agy',
+        args: ['acp'],
+        runtime: 'antigravity',
+        env: {},
+      }
+      const beforeIdentity = acpLaunchFingerprint({ profileId: 'antigravity', config: profile })
+      const launch = await prepareAgentLaunch('antigravity', profile, undefined, {
+        endpoint: { name: 'dshteam_launch', url: 'http://127.0.0.1:41234/bridge' },
+        resolveHomeDir: async () => isolatedHome,
+      })
+      expect(launch.mcpDeliveredViaConfig).toBe(true)
+      expect(launch.argv).toEqual(['agy', 'acp'])
+      expect(launch.spawnPlan.argv).toEqual(['agy', 'acp', '--gemini-dir', isolatedHome])
+      expect(acpLaunchFingerprint({ profileId: 'antigravity', config: profile })).toEqual(beforeIdentity)
+      const cfg = JSON.parse(await readFile(join(isolatedHome, 'config', 'mcp_config.json'), 'utf8')) as {
+        mcpServers: Record<string, { serverUrl?: string }>
+      }
+      expect(cfg.mcpServers.dshteam_launch).toEqual({ serverUrl: 'http://127.0.0.1:41234/bridge' })
+      await launch.close?.()
+
+      // No fallback: without a sidecar home the session is refused rather than
+      // silently truncated through ACP `mcpServers`.
+      await expect(prepareAgentLaunch('antigravity', profile)).rejects.toThrow('ACP_ANTIGRAVITY_CONFIG_MCP_REQUIRED')
+      await expect(
+        prepareAgentLaunch('antigravity', profile, undefined, {
+          endpoint: { name: 'dsh', url: 'http://127.0.0.1:41234/legacy' },
+          resolveHomeDir: async () => {
+            throw new Error('ACP_ANTIGRAVITY_ISOLATED_HOME_UNAVAILABLE: no sidecar')
+          },
+        }),
+      ).rejects.toThrow('ACP_ANTIGRAVITY_ISOLATED_HOME_UNAVAILABLE')
+
+      // A configured --gemini-dir / ANTIGRAVITY_GEMINI_DIR is replaced by the isolated home.
+      const overridden = await prepareAgentLaunch(
+        'antigravity',
+        { ...profile, args: ['acp', '--gemini-dir', '/user/custom'], env: { ANTIGRAVITY_GEMINI_DIR: '/user/custom' } },
+        undefined,
+        {
+          endpoint: { name: 'dsh', url: 'http://127.0.0.1:41234/bridge' },
+          resolveHomeDir: async () => isolatedHome,
+        },
+      )
+      expect(overridden.argv).toEqual(['agy', 'acp'])
+      expect(overridden.spawnPlan.argv).toEqual(['agy', 'acp', '--gemini-dir', isolatedHome])
+      expect(overridden.spawnPlan.env).not.toHaveProperty('ANTIGRAVITY_GEMINI_DIR')
+      await overridden.close?.()
+    } finally {
+      await rm(isolatedHome, { recursive: true, force: true })
+    }
   })
 })

@@ -68,12 +68,18 @@ export function sameSwitchableAgent(
   )
 }
 
+export type AcpMcpDeliveryMode = 'acp-session' | 'config-dir'
+
 export function sessionCompatibilityOptions(
   runtime: AcpAgentId | undefined,
   profile?: Pick<AcpStubAgentConfig, 'command' | 'args' | 'runtime'>,
 ) {
   return {
     enableClaudeDraftSubagents: runtime === 'claude' && claudeCompatibility.enableDraftSubagents,
+    // Agents that force eager loading or truncate session-injected `mcpServers`
+    // can receive the loopback bridge via an isolated config directory so they
+    // use native progressive tool disclosure instead.
+    ...(runtime === 'antigravity' ? { mcpDeliveryMode: 'config-dir' as const } : {}),
     ...codebuddySessionOptions(runtime, profile),
   }
 }

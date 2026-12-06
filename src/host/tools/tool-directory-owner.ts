@@ -7,7 +7,7 @@ import type { ReadStepToolAdmission, StepToolAdmission } from './step-tool-admis
 
 interface ToolDirectoryOptions {
   readonly agent: Agent
-  readonly tools: Pick<Context['tools'], 'get'>
+  readonly tools: Pick<Context['tools'], 'get'> & Partial<Pick<Context['tools'], 'getAll'>>
   /** Exact advertised owners; replacement registrations never update this directory. */
   readonly definitions: ReadonlyMap<string, ToolDefinition>
   readonly lifetime: AbortSignal
@@ -32,6 +32,8 @@ interface PermissionFence {
 /** One MCP lease's advertised directory and approval validity, separate from accepted execution. */
 export class ToolDirectoryOwner {
   private readonly toolLifetimes: ReadonlyMap<string, AbortController>
+  /** Scope entries already visible when this directory was built, so subset/PTC filters never loop. */
+  private readonly baselineScopeDefinitions: ReadonlyMap<string, ToolDefinition>
   private readonly permissionFences = new WeakMap<object, PermissionFence>()
   private permissionGeneration = new AbortController()
   private promptSignal: AbortSignal | undefined
@@ -39,6 +41,32 @@ export class ToolDirectoryOwner {
 
   constructor(private readonly options: ToolDirectoryOptions) {
     this.toolLifetimes = new Map([...options.definitions.keys()].map((name) => [name, new AbortController()]))
+    const baseline = new Map<string, ToolDefinition>(options.definitions)
+    for (const definition of this.readScopeDefinitions()) baseline.set(definition.name, definition)
+    this.baselineScopeDefinitions = baseline
+  }
+
+  private readScopeDefinitions(): readonly ToolDefinition[] {
+    if (typeof this.options.tools.getAll !== 'function') return []
+    try {
+      return this.options.tools.getAll(this.options.agent)
+    } catch {
+      return []
+    }
+  }
+
+  /** Tools added to or replaced in this Agent's scope since this directory snapshot was built. */
+  addedToolNames(): string[] {
+    const added: string[] = []
+    for (const definition of this.readScopeDefinitions()) {
+      if (
+        this.options.definitions.get(definition.name) !== definition &&
+        this.baselineScopeDefinitions.get(definition.name) !== definition
+      ) {
+        added.push(definition.name)
+      }
+    }
+    return added.sort()
   }
 
   get prompt(): AbortSignal | undefined {
@@ -111,7 +139,7 @@ export class ToolDirectoryOwner {
   needsRefresh(): boolean {
     for (const definition of this.options.definitions.values())
       if (!this.isDefinitionLive(definition, false)) return true
-    return false
+    return this.addedToolNames().length > 0
   }
 
   revokeStaleTools(): void {

@@ -161,6 +161,8 @@ import { hostLocale } from './host-locale.ts'
 import { AcpClientError, AcpDisconnectedError } from '../../protocol/v1/errors.ts'
 import { AcpHostContinuity, ensureHostContinuity } from './host-continuity.ts'
 import { AcpHostSettlementError } from '../../runtime/session/mcp-lease.ts'
+import type { AcpMcpLeaseNaming } from '../../runtime/session/mcp-lease.ts'
+import { resolveAgyMcpServerName } from '../../runtime/process/agy-mcp-home.ts'
 import { AcpSteeringRequestError, supportsFork } from '../../protocol/v1/connection.ts'
 import type { AcpSessionNotification } from '../../protocol/v1/types.ts'
 import { ReplySegments } from './reply-segments.ts'
@@ -596,6 +598,7 @@ export class AcpProfileAdapter extends LlmAdapter {
       capabilities: acp.AgentCapabilities | undefined,
       wireProfile?: string,
       schemas?: readonly ToolSchema[],
+      mcp?: AcpMcpLeaseNaming,
     ) => Promise<import('../../runtime/session/mcp-lease.ts').AcpMcpLease | undefined>,
     private readonly mcpKey?: (sessionId: string, schemas?: readonly ToolSchema[]) => unknown,
     private readonly controlsChanged?: (sessionId: string) => void,
@@ -5406,9 +5409,14 @@ export class AcpProfileAdapter extends LlmAdapter {
       ...(this.createMcpLease === undefined
         ? {}
         : {
-            createMcpLease: (capabilities: acp.AgentCapabilities | undefined) =>
-              this.createMcpLease!(sessionId, capabilities, runtime, this.admittedToolSchemas.get(sessionId)),
+            createMcpLease: (capabilities: acp.AgentCapabilities | undefined, mcp?: AcpMcpLeaseNaming) =>
+              this.createMcpLease!(sessionId, capabilities, runtime, this.admittedToolSchemas.get(sessionId), mcp),
           }),
+      // The config-directory bridge name is fixed before the lease starts so the
+      // HTTP server and the written MCP configuration always agree.
+      ...(runtime === 'antigravity' && this.createMcpLease !== undefined
+        ? { resolveMcpServerName: () => resolveAgyMcpServerName({ env: process.env }) }
+        : {}),
       ...(this.log === undefined
         ? {}
         : {
@@ -5445,7 +5453,7 @@ export class AcpProfileAdapter extends LlmAdapter {
             },
           }
         : {}),
-      prepareLaunch: (config, cwd, preToolUse) =>
+      prepareLaunch: (config, cwd, preToolUse, mcpEndpoint) =>
         prepareAgentLaunch(
           runtime,
           config as AcpStubAgentConfig,
@@ -5455,6 +5463,21 @@ export class AcpProfileAdapter extends LlmAdapter {
                 cwd,
                 onPreToolUse: preToolUse,
                 resolveExecutable: (command, env) => processSeam.resolveExecutable(command, env),
+              },
+          // Antigravity has no fallback delivery: without the sidecar store or a
+          // pre-started bridge, prepareAgentLaunch refuses the session instead of
+          // silently truncating the tool set through ACP `mcpServers`.
+          runtime !== 'antigravity' || this.sidecar === undefined || mcpEndpoint === undefined
+            ? undefined
+            : {
+                endpoint: mcpEndpoint,
+                resolveHomeDir: async () => {
+                  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId) || sessionId.includes('..'))
+                    throw new Error(
+                      `ACP_ANTIGRAVITY_ISOLATED_HOME_UNAVAILABLE: session id ${JSON.stringify(sessionId)} cannot name an isolated Antigravity home.`,
+                    )
+                  return path.join(this.sidecar!.root, 'agy-homes', sessionId)
+                },
               },
         ),
       createFileSystemHandlers: () =>
