@@ -105,6 +105,85 @@ export function antigravityToolIdentity(
   return { tool, source: 'antigravity-meta' }
 }
 
+/**
+ * Unwrap Antigravity's native lazy MCP invocation envelope (`call_mcp_tool`) when
+ * it targets this session's bridge `serverName`.
+ * - Returns `undefined` for non-wrapper calls and for valid `call_mcp_tool` calls
+ *   targeting an unrelated MCP server (so external user MCP servers stay native).
+ * - Returns `{}` for a malformed or conflicting wrapper targeting this server (or
+ *   a `call_mcp_tool` without a valid `ServerName`), blocking fallback to remembered
+ *   presentation or title-only hints.
+ */
+export function antigravityDeferredInput(
+  call: ToolCallUpdate,
+  serverName: string,
+):
+  | {
+      tool?: string
+      params?: Record<string, unknown>
+    }
+  | undefined {
+  if (isAntigravityInteractionCall(call)) return undefined
+  const input = plainToolRecord(call.rawInput)
+  const hasEnvelopeFields =
+    input !== undefined && (Object.hasOwn(input, 'ServerName') || Object.hasOwn(input, 'ToolName'))
+  if (call.name !== 'call_mcp_tool' && !hasEnvelopeFields) return undefined
+  if (input === undefined) return {}
+
+  const server = input.ServerName
+  if (typeof server !== 'string' || server.length === 0) return {}
+  // Calls targeting another MCP server (e.g. a user-configured server in mcp_config.json)
+  // are outside this bridge's authority.
+  if (server !== serverName) return undefined
+
+  if (call.name != null && call.name !== 'call_mcp_tool') return {}
+  const tool = input.ToolName
+  if (typeof tool !== 'string' || tool.length === 0) return {}
+  if (
+    Object.hasOwn(input, 'Arguments') &&
+    input.Arguments !== undefined &&
+    plainToolRecord(input.Arguments) === undefined
+  )
+    return {}
+  const params =
+    Object.hasOwn(input, 'Arguments') && input.Arguments !== undefined ? plainToolRecord(input.Arguments)! : {}
+
+  // Any explicit MCP metadata attached alongside the wrapper must agree byte-for-byte.
+  const metadata = plainToolRecord(call._meta)
+  if (call._meta != null && metadata === undefined) return {}
+  if (metadata !== undefined) {
+    const mcp = plainToolRecord(metadata.mcp)
+    if (Object.hasOwn(metadata, 'mcp') && metadata.mcp !== undefined && mcp === undefined) return {}
+    const metaMatches = (record: Record<string, unknown>, key: string, expected: string): boolean =>
+      !Object.hasOwn(record, key) || record[key] === expected
+    if (
+      (Object.hasOwn(metadata, 'is_mcp_tool_call') && metadata.is_mcp_tool_call !== true) ||
+      !metaMatches(metadata, 'server', serverName) ||
+      !metaMatches(metadata, 'serverName', serverName) ||
+      !metaMatches(metadata, 'tool', tool) ||
+      !metaMatches(metadata, 'toolName', tool) ||
+      (mcp !== undefined &&
+        (!metaMatches(mcp, 'server', serverName) ||
+          !metaMatches(mcp, 'serverName', serverName) ||
+          !metaMatches(mcp, 'tool', tool) ||
+          !metaMatches(mcp, 'toolName', tool)))
+    )
+      return {}
+  }
+
+  return { tool, params }
+}
+
+/**
+ * Longest native tool name Antigravity still declares. It prefixes every MCP tool
+ * with `mcp_<server>_` and rejects a declared name beyond 64 characters outright.
+ */
+export const ANTIGRAVITY_DECLARED_TOOL_NAME_MAX = 64
+
+export function antigravityDeclaredToolNameBudget(serverName: string): number {
+  return ANTIGRAVITY_DECLARED_TOOL_NAME_MAX - `mcp_${serverName}_`.length
+}
+
 /** An unqualified title may identify a presentation row, never a permission. */
 export function antigravityTitledTool(title: unknown, serverName: string): string | undefined {
   const prefix = `${serverName}_`

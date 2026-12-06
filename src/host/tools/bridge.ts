@@ -8,16 +8,19 @@ import type { ToolDefinition, ToolExecutionResult, ToolBatchResult } from '@deep
 import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import type { ReadStepToolAdmission } from './step-tool-admissions.ts'
 import { ToolDirectoryOwner } from './tool-directory-owner.ts'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import type * as acp from '@agentclientprotocol/sdk'
 import { Server } from '@modelcontextprotocol/server'
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node'
 import { AcpHostSettlementError } from '../../runtime/session/mcp-lease.ts'
-import type { AcpMcpLease } from '../../runtime/session/mcp-lease.ts'
+import type { AcpMcpLease, AcpMcpLeaseNaming } from '../../runtime/session/mcp-lease.ts'
 import type { AcpPermissionCheck } from '../../domain/policy/permission-check.ts'
 import { rejectPermissionOnce, withDshTeamPermissionPresentation } from '../../domain/policy/permissions.ts'
 import {
   isAntigravityInteractionCall,
+  antigravityDeferredInput,
+  antigravityDeclaredToolNameBudget,
   antigravityToolIdentity,
   antigravityTitledTool,
   antigravityPresentationTool,
@@ -461,6 +464,7 @@ export async function createDshToolBridge(
   wireProfile?: string,
   schemas?: readonly ToolSchema[],
   readAdmission?: ReadStepToolAdmission,
+  naming?: AcpMcpLeaseNaming,
 ): Promise<AcpMcpLease | undefined> {
   const trace = ctx.get('acpLiveDiagnostics', false)
   const liveDiagnosticTraceEnabled = () => trace?.enabled() === true
@@ -510,6 +514,7 @@ export async function createDshToolBridge(
     remoteOutcomeKnown: boolean
     externallyAborted: boolean
     handoff: 'none' | 'yield' | 'concluded'
+    readonly announcedAddedTools: Set<string>
   }
   type PendingFeedback = {
     readonly context: unknown
@@ -582,7 +587,45 @@ export async function createDshToolBridge(
     }
   }
   const nonce = randomBytes(8).toString('hex')
-  const serverName = wireProfile === 'devin' ? 'dsh' : `dshteam_${nonce}`
+  let currentCapabilities = capabilities
+  const initialToolsListed = Promise.withResolvers<void>()
+  let initialToolsListResolved = false
+  const markInitialToolsListed = (): void => {
+    if (initialToolsListResolved) return
+    initialToolsListResolved = true
+    initialToolsListed.resolve()
+  }
+  const serverName = naming?.serverName ?? (wireProfile === 'devin' ? 'dsh' : `dshteam_${nonce}`)
+  // Antigravity declares each tool as `mcp_<server>_<tool>` and drops any name
+  // longer than 64 characters. A tool that cannot fit is listed under a short
+  // deterministic alias and mapped back before lookup, permission and display, so
+  // no admitted tool becomes unreachable. Only a pinned (config-delivered) name
+  // carries this budget; other Agents keep native tool names.
+  const toolNameBudget =
+    wireProfile === 'antigravity' && naming?.serverName !== undefined
+      ? antigravityDeclaredToolNameBudget(serverName)
+      : undefined
+  const aliasedTools = new Map<string, string>()
+  const declaredToolName = (name: string): string => {
+    if (toolNameBudget === undefined || name.length <= toolNameBudget) return name
+    const existing = aliasedTools.get(name)
+    if (existing !== undefined) return existing
+    const digest = createHash('sha256').update(name).digest('hex')
+    // The alias must not collide with a real tool or an earlier alias.
+    for (let length = 10; length <= digest.length; length += 2) {
+      const alias = `dsh_x_${digest.slice(0, length)}`
+      if (!names.has(alias) && ![...aliasedTools.values()].includes(alias)) {
+        aliasedTools.set(name, alias)
+        return alias
+      }
+    }
+    return name
+  }
+  const toolOfDeclared = (declared: string): string => {
+    if (aliasedTools.size === 0) return declared
+    for (const [tool, alias] of aliasedTools) if (alias === declared) return tool
+    return declared
+  }
   const path = `/${randomBytes(32).toString('hex')}`
   // The connection owns caller identity. Keep native tool names intact so
   // upstream prompts, descriptions and plugin instructions share one contract.
@@ -590,7 +633,16 @@ export async function createDshToolBridge(
   const scopedInstructions = bridgeInstructions(names)
   const presented = new Map<string, string>()
   const identityOf = (call: acp.ToolCallUpdate): { tool?: string; source?: AcpPermissionCheck['identitySource'] } => {
-    if (wireProfile === 'antigravity') return antigravityToolIdentity(call, serverName)
+    if (wireProfile === 'antigravity') {
+      const deferred = declaredDeferredInput(call)
+      if (deferred !== undefined) {
+        return deferred.tool === undefined
+          ? { source: 'antigravity-deferred-input' }
+          : { tool: deferred.tool, source: 'antigravity-deferred-input' }
+      }
+      const meta = antigravityToolIdentity(call, serverName)
+      return meta.tool === undefined ? meta : { ...meta, tool: toolOfDeclared(meta.tool) }
+    }
     const meta = call._meta?.claudeCode as { toolName?: unknown } | undefined
     const candidates: Array<{ tool: string | undefined; source: AcpPermissionCheck['identitySource'] }> = []
     const deferred = wireProfile === 'codebuddy' ? codeBuddyDeferredInput(call, serverName) : undefined
@@ -635,6 +687,17 @@ export async function createDshToolBridge(
       return { source: first.source }
     return { tool: first.tool, source: first.source }
   }
+  /** Deferred Antigravity envelopes carry the declared (possibly aliased) tool name. */
+  const declaredDeferredInput = (call: acp.ToolCallUpdate) => {
+    const deferred = antigravityDeferredInput(call, serverName)
+    return deferred === undefined || deferred.tool === undefined
+      ? deferred
+      : { ...deferred, tool: toolOfDeclared(deferred.tool) }
+  }
+  const declaredTitleTool = (call: acp.ToolCallUpdate): string | undefined => {
+    const declared = antigravityTitledTool(call.title, serverName)
+    return declared === undefined ? undefined : toolOfDeclared(declared)
+  }
   const definitionOf = (call: acp.ToolCallUpdate): ToolSchema | undefined => {
     const tool = identityOf(call).tool
     return tool === undefined ? undefined : names.get(tool)
@@ -655,7 +718,7 @@ export async function createDshToolBridge(
       wireProfile === 'devin'
         ? devinToolTitleHint(call.title)
         : wireProfile === 'antigravity'
-          ? antigravityTitledTool(call.title, serverName)
+          ? declaredTitleTool(call)
           : undefined
     const facts: Omit<AcpPermissionCheck, 'reason'> = {
       ...(source === undefined ? {} : { identitySource: source }),
@@ -665,7 +728,8 @@ export async function createDshToolBridge(
         call._meta?.['cognition.ai/toolName'] != null ||
         source === 'codex-input' ||
         source === 'codebuddy-deferred-input' ||
-        source === 'antigravity-meta',
+        source === 'antigravity-meta' ||
+        source === 'antigravity-deferred-input',
       titleMatchesCurrentTool: titleName !== undefined && names.has(titleName),
     }
     // This lease owns only its advertised DSH tools. A native Agent tool has
@@ -788,18 +852,23 @@ export async function createDshToolBridge(
       const requestId = notification.params.requestId
       if (requestId !== undefined) activeCalls.get(requestId)?.abort()
     })
-    server.setRequestHandler('tools/list', async () => ({
-      tools: [...names]
-        .filter(([name, definition]) => directory.isDefinitionLive(name, definition, false))
-        .map(([name]) => ({
-          name,
-          description: visible.get(name)!.description,
-          inputSchema: {
-            ...visible.get(name)!.parameters,
-            type: 'object' as const,
-          },
-        })),
-    }))
+    server.setRequestHandler('tools/list', async () => {
+      markInitialToolsListed()
+      return {
+        tools: [...names]
+          .filter(([name, definition]) => directory.isDefinitionLive(name, definition, false))
+          .map(([name]) => ({
+            name: declaredToolName(name),
+            description: aliasedTools.has(name)
+              ? `[DSH tool: ${name}] ${visible.get(name)!.description}`
+              : visible.get(name)!.description,
+            inputSchema: {
+              ...visible.get(name)!.parameters,
+              type: 'object' as const,
+            },
+          })),
+      }
+    })
     server.setRequestHandler('tools/call', async (request, context) => {
       const requestId = context.mcpReq.id
       let diagnosticHandlerBase:
@@ -854,7 +923,7 @@ export async function createDshToolBridge(
       const callRecord: ToolCallRecord = {}
       callPrompt.calls.add(callRecord)
       const call = (async () => {
-        const definition = names.get(request.params.name)
+        const definition = names.get(toolOfDeclared(request.params.name))
         if (!directory.isLive() || !sameAdmission() || directory.prompt === undefined || directory.prompt.aborted)
           throw new Error('ACP_TEAM_PROMPT_INACTIVE')
         if (definition === undefined || !directory.isDefinitionLive(definition.name, definition))
@@ -1051,6 +1120,7 @@ export async function createDshToolBridge(
           }
           let result: ToolExecutionResult
           let batch: ToolBatchResult
+          const addedToolsBefore = new Set(directory.addedToolNames())
           try {
             batch = await agents.withInitiator(agent, () =>
               tools.execute({
@@ -1125,6 +1195,29 @@ export async function createDshToolBridge(
           }
           const additionalContexts = batch.additionalContexts
           for (const context of additionalContexts) injectFeedback(context, callPrompt)
+          const newlyRegisteredTools =
+            result.isError !== true && !batch.concluded && callPrompt.handoff !== 'concluded'
+              ? directory
+                  .addedToolNames()
+                  .filter((name) => !addedToolsBefore.has(name) && !callPrompt.announcedAddedTools.has(name))
+              : []
+          if (newlyRegisteredTools.length > 0 && typeof agent.inject === 'function') {
+            for (const name of newlyRegisteredTools) callPrompt.announcedAddedTools.add(name)
+            if (agent.inbox.nextStep.length === 0) {
+              injectFeedback(
+                createUserMessage({
+                  content: [
+                    {
+                      type: 'text',
+                      text: `DSH registered new tools for this session: ${newlyRegisteredTools.join(', ')}. Continue using the refreshed tool directory.`,
+                    },
+                  ],
+                  source: { kind: 'tool-registry' },
+                }),
+                callPrompt,
+              )
+            }
+          }
           if (callPrompt.feedbackCommitFailed)
             throw new AcpHostSettlementError('ACP_HOST_FEEDBACK_COMMIT_FAILED', {
               remoteOutcomeKnown: callPrompt.remoteOutcomeKnown,
@@ -1132,7 +1225,7 @@ export async function createDshToolBridge(
           const content = await toolContent(
             result.content,
             bodySignal,
-            capabilities?.promptCapabilities?.image === true,
+            currentCapabilities?.promptCapabilities?.image === true,
             ctx.get('attachments', false),
           )
           if (
@@ -1208,7 +1301,9 @@ export async function createDshToolBridge(
               text: generatedContextBlock(
                 repeatToolReminderPending
                   ? 'DSH has queued feedback because this tool was repeated. Stop repeating the tool call and end this ACP response now so DSH can deliver the pending feedback. Then continue based on that feedback.'
-                  : 'DSH has queued input for your next step. End this ACP response now with a brief progress update, without a final answer; DSH will deliver the pending input and continue the turn.',
+                  : newlyRegisteredTools.length > 0
+                    ? `DSH registered new tools (${newlyRegisteredTools.join(', ')}) for your next step. End this ACP response now with a brief progress update, without a final answer; DSH will refresh the tool directory and continue the turn.`
+                    : 'DSH has queued input for your next step. End this ACP response now with a brief progress update, without a final answer; DSH will deliver the pending input and continue the turn.',
               ),
             })
           } else if (callPrompt.handoff === 'yield') {
@@ -1302,8 +1397,8 @@ export async function createDshToolBridge(
     throw error
   })
   const url = `http://127.0.0.1:${port}${path}`
-  const servers: acp.McpServer[] =
-    capabilities?.mcpCapabilities?.http === true
+  const buildServers = (caps: acp.AgentCapabilities | undefined): acp.McpServer[] =>
+    caps?.mcpCapabilities?.http === true
       ? [{ type: 'http', name: serverName, url, headers: [] }]
       : [
           {
@@ -1316,13 +1411,34 @@ export async function createDshToolBridge(
             ],
           },
         ]
+  let currentServers: acp.McpServer[] = buildServers(currentCapabilities)
   let closing: Promise<void> | undefined
   const listeners: Array<() => unknown> = []
   const lease: AcpMcpLease = {
     signal: lifetime.signal,
     needsRefresh: () => directory.needsRefresh(),
     instructions: `Current DSH tools connection: MCP server ${serverName}. ${toolDiscoveryInstructions(wireProfile)} ${scopedInstructions} Each session has its own connection and caller identity. Do not copy a connection address or server identity to another session.${hasTeams ? ' Agent names resolve within the caller’s subagent tree.' : ''} Pending DSH messages are delivered after you end the current response; give a brief progress update when asked to yield.`,
-    servers,
+    get servers() {
+      return currentServers
+    },
+    httpEndpoint: { name: serverName, url },
+    updateCapabilities(nextCapabilities) {
+      currentCapabilities = nextCapabilities
+      currentServers = buildServers(nextCapabilities)
+    },
+    async waitForInitialDiscovery(signal) {
+      if (initialToolsListResolved || signal?.aborted || lifetime.signal.aborted) return
+      const waitSignal = signal === undefined ? lifetime.signal : AbortSignal.any([lifetime.signal, signal])
+      if (waitSignal.aborted) return
+      await new Promise<void>((resolveWait) => {
+        const finish = (): void => {
+          waitSignal.removeEventListener('abort', finish)
+          resolveWait()
+        }
+        waitSignal.addEventListener('abort', finish, { once: true })
+        void initialToolsListed.promise.then(finish)
+      })
+    },
     ...(diagnosticLeaseId === undefined ? {} : { diagnosticLeaseId }),
     beginPrompt(signal, reportCallback, promptOrdinal, concludedCallback, bodySignal, successfulToolResultCallback) {
       if ([...drainingPrompts].some((scope) => scope.batchFailed))
@@ -1351,6 +1467,7 @@ export async function createDshToolBridge(
         remoteOutcomeKnown: false,
         externallyAborted: false,
         handoff: 'none',
+        announcedAddedTools: new Set(),
       }
     },
     endPrompt(options) {
@@ -1474,10 +1591,16 @@ export async function createDshToolBridge(
     presentTool(call) {
       if (wireProfile === 'antigravity' && isAntigravityInteractionCall(call)) return call
       const identity = identityOf(call)
-      const deferred = wireProfile === 'codebuddy' ? codeBuddyDeferredInput(call, serverName) : undefined
+      const deferred =
+        wireProfile === 'codebuddy'
+          ? codeBuddyDeferredInput(call, serverName)
+          : wireProfile === 'antigravity'
+            ? declaredDeferredInput(call)
+            : undefined
       const acceptedDeferred =
         deferred?.tool !== undefined &&
-        identity.source === 'codebuddy-deferred-input' &&
+        ((wireProfile === 'codebuddy' && identity.source === 'codebuddy-deferred-input') ||
+          (wireProfile === 'antigravity' && identity.source === 'antigravity-deferred-input')) &&
         identity.tool === deferred.tool
       const wrapperCall = deferred !== undefined
       const definition = identity.tool === undefined ? undefined : names.get(identity.tool)
@@ -1516,7 +1639,8 @@ export async function createDshToolBridge(
       }
       let name = definition?.name ?? (wrapperCall ? undefined : presented.get(call.toolCallId))
       if (name === undefined && wireProfile === 'antigravity') {
-        const tool = antigravityPresentationTool(call, serverName)
+        const declared = antigravityPresentationTool(call, serverName)
+        const tool = declared === undefined ? undefined : toolOfDeclared(declared)
         name = (tool !== undefined && names.has(tool) ? tool : undefined) ?? resolveAntigravityNativeTool(call)
       }
       if (name === undefined) return call
@@ -1549,7 +1673,7 @@ export async function createDshToolBridge(
       }
 
       const { rawInput, rawOutput, content, title } = normalizeAntigravityPresentation(
-        call.rawInput,
+        acceptedDeferred && deferred.params !== undefined ? deferred.params : call.rawInput,
         call.rawOutput,
         call.content,
         name,

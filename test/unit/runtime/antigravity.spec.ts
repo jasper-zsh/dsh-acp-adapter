@@ -1,11 +1,19 @@
-import { describe, expect, it } from 'vitest'
-import { executableOverrideEnvFor } from '../../../src/agents/compatibility.ts'
+import { afterEach, describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import type * as acp from '@agentclientprotocol/sdk'
+import { executableOverrideEnvFor, sessionCompatibilityOptions } from '../../../src/agents/compatibility.ts'
 import {
   formatAntigravityAskQuestionResult,
   normalizeAntigravityPresentation,
   resolveAntigravityNativeTool,
 } from '../../../src/host/tools/antigravity.ts'
-import { isAntigravityInteractionCall } from '../../../src/agents/antigravity.ts'
+import {
+  ANTIGRAVITY_DECLARED_TOOL_NAME_MAX,
+  antigravityDeclaredToolNameBudget,
+  antigravityDeferredInput,
+  isAntigravityInteractionCall,
+} from '../../../src/agents/antigravity.ts'
+import { createDshToolBridge } from '../../../src/host/tools/bridge.ts'
 
 describe('antigravity MCP adapter and schema parsing', () => {
   it('fingerprints the executable variable consumed by the confirmed wrapper', () => {
@@ -245,6 +253,359 @@ describe('antigravity MCP adapter and schema parsing', () => {
       expect(normalized.rawOutput).toBe(
         'Encountered retryable error from model provider: Agent execution terminated due to error',
       )
+    })
+  })
+
+  describe('deferred call_mcp_tool identity and presentation unwrapping', () => {
+    const cleanups: Array<() => Promise<unknown>> = []
+    afterEach(async () => {
+      for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+    })
+
+    it('advertises config-dir MCP delivery for Antigravity sessions', () => {
+      expect(sessionCompatibilityOptions('antigravity')).toMatchObject({ mcpDeliveryMode: 'config-dir' })
+      expect(sessionCompatibilityOptions('codex')).not.toHaveProperty('mcpDeliveryMode')
+    })
+
+    it('unwraps valid call_mcp_tool envelopes targeting this session bridge', () => {
+      expect(
+        antigravityDeferredInput(
+          {
+            toolCallId: 'lazy-1',
+            name: 'call_mcp_tool',
+            title: 'MCP Tool glob',
+            rawInput: { ServerName: 'dshteam_abc', ToolName: 'glob', Arguments: { pattern: '*.ts' } },
+          },
+          'dshteam_abc',
+        ),
+      ).toEqual({ tool: 'glob', params: { pattern: '*.ts' } })
+
+      expect(
+        antigravityDeferredInput(
+          {
+            toolCallId: 'lazy-2',
+            name: 'call_mcp_tool',
+            rawInput: { ServerName: 'dshteam_abc', ToolName: 'working_directory' },
+          },
+          'dshteam_abc',
+        ),
+      ).toEqual({ tool: 'working_directory', params: {} })
+
+      expect(
+        antigravityDeferredInput(
+          {
+            toolCallId: 'lazy-3',
+            name: 'call_mcp_tool',
+            rawInput: { ServerName: 'dshteam_abc', ToolName: 'glob', Arguments: { pattern: '*.md' } },
+            _meta: { is_mcp_tool_call: true, mcp: { server: 'dshteam_abc', tool: 'glob' } },
+          },
+          'dshteam_abc',
+        ),
+      ).toEqual({ tool: 'glob', params: { pattern: '*.md' } })
+    })
+
+    it('ignores call_mcp_tool calls targeting other user MCP servers and rejects conflicting or malformed wrappers', () => {
+      // Unrelated user MCP server stays outside bridge ownership.
+      expect(
+        antigravityDeferredInput(
+          {
+            toolCallId: 'other-mcp',
+            name: 'call_mcp_tool',
+            rawInput: { ServerName: 'runpod', ToolName: 'list-pods', Arguments: {} },
+          },
+          'dshteam_abc',
+        ),
+      ).toBeUndefined()
+
+      // Malformed or conflicting wrappers return `{}` (blocking fallback).
+      for (const invalid of [
+        { toolCallId: 'bad-1', name: 'call_mcp_tool', rawInput: {} },
+        { toolCallId: 'bad-2', name: 'call_mcp_tool', rawInput: { ServerName: 'dshteam_abc' } },
+        { toolCallId: 'bad-3', name: 'call_mcp_tool', rawInput: { ServerName: 'dshteam_abc', ToolName: '' } },
+        {
+          toolCallId: 'bad-4',
+          name: 'call_mcp_tool',
+          rawInput: { ServerName: 'dshteam_abc', ToolName: 'glob', Arguments: ['not-an-object'] },
+        },
+        {
+          toolCallId: 'bad-5',
+          name: 'run_command',
+          rawInput: { ServerName: 'dshteam_abc', ToolName: 'glob', Arguments: {} },
+        },
+        {
+          toolCallId: 'bad-6',
+          name: 'call_mcp_tool',
+          rawInput: { ServerName: 'dshteam_abc', ToolName: 'glob', Arguments: {} },
+          _meta: { mcp: { server: 'dshteam_abc', tool: 'bash' } },
+        },
+        {
+          toolCallId: 'bad-7',
+          name: 'call_mcp_tool',
+          rawInput: { ServerName: 'dshteam_abc', ToolName: 'glob', Arguments: {} },
+          _meta: { is_mcp_tool_call: false },
+        },
+      ] satisfies acp.ToolCallUpdate[]) {
+        expect(antigravityDeferredInput(invalid, 'dshteam_abc')).toEqual({})
+      }
+    })
+
+    it('verifies permissions, revokes on removal, and unwraps presentation through the live Antigravity tool bridge', async () => {
+      const owner = new Context()
+      cleanups.push(() => owner.fiber.dispose())
+      const agent = { id: 'agy-lazy-agent', inbox: { nextStep: [], nextTurn: [] } }
+      const definitions = new Map(
+        ['glob', 'read'].map((name) => [
+          name,
+          { name, description: name, parameters: { type: 'object' as const, properties: {} } },
+        ]),
+      )
+      const tools = {
+        get: (name: string) => definitions.get(name),
+        executable: (name: string) => definitions.get(name),
+      }
+      owner.provide('tools', tools as never)
+      const listeners = new Map<string, () => void>()
+      const ctx = {
+        inject: owner.inject.bind(owner),
+        get: (name: string) =>
+          name === 'tools'
+            ? tools
+            : name === 'agents'
+              ? { get: (id: string) => (id === agent.id ? agent : undefined) }
+              : undefined,
+        on: (name: string, callback: () => void) => {
+          listeners.set(name, callback)
+          return () => listeners.delete(name)
+        },
+      } as unknown as Context
+
+      const lease = await createDshToolBridge(ctx, agent.id, { mcpCapabilities: { http: true } }, 'antigravity', [
+        ...definitions.values(),
+      ])
+      if (lease === undefined) throw new Error('Expected Antigravity bridge lease')
+      cleanups.push(() => lease.close())
+      lease.beginPrompt(new AbortController().signal)
+      const serverName = lease.httpEndpoint!.name
+
+      const lazyCall: acp.ToolCallUpdate = {
+        toolCallId: 'call-1',
+        name: 'call_mcp_tool',
+        title: 'MCP Tool glob',
+        rawInput: { ServerName: serverName, ToolName: 'glob', Arguments: { pattern: 'src/**/*.ts' } },
+      }
+      const presented = lease.presentTool!(lazyCall)
+      expect(presented).toMatchObject({
+        name: 'glob',
+        title: 'glob',
+        kind: 'search',
+        rawInput: { pattern: 'src/**/*.ts' },
+      })
+
+      const request: acp.RequestPermissionRequest = {
+        sessionId: 'acp',
+        toolCall: lazyCall,
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      }
+      const inspection = await lease.inspectPermission!(request)
+      expect(inspection).toMatchObject({
+        reason: 'approval-required',
+        toolName: 'glob',
+        identitySource: 'antigravity-deferred-input',
+        structuredIdentityPresent: true,
+      })
+      const permSignal = lease.permissionSignal!(request)
+      expect(permSignal?.aborted).toBe(false)
+      expect(lease.validatePermissionDecision!(request)).toBe(true)
+
+      // Conflicting wrapper reusing the same toolCallId must not fall back to remembered 'glob'.
+      const conflictingCall: acp.ToolCallUpdate = {
+        toolCallId: 'call-1',
+        name: 'call_mcp_tool',
+        rawInput: { ServerName: serverName, ToolName: 'glob', Arguments: 'bad' },
+      }
+      expect(lease.presentTool!(conflictingCall)).toEqual(conflictingCall)
+      expect(
+        await lease.inspectPermission!({
+          ...request,
+          toolCall: conflictingCall,
+        }),
+      ).toMatchObject({
+        reason: 'identity-unmatched',
+        identitySource: 'antigravity-deferred-input',
+      })
+
+      // Unrelated external MCP server remains native/unmatched.
+      const externalCall: acp.ToolCallUpdate = {
+        toolCallId: 'call-ext',
+        name: 'call_mcp_tool',
+        rawInput: { ServerName: 'runpod', ToolName: 'list-pods', Arguments: {} },
+      }
+      expect(lease.presentTool!(externalCall)).toEqual(externalCall)
+      expect(await lease.inspectPermission!({ ...request, toolCall: externalCall })).toMatchObject({
+        reason: 'identity-unmatched',
+      })
+
+      // Revoking 'glob' aborts its pending permission fence.
+      definitions.delete('glob')
+      listeners.get('tools/change')!()
+      expect(permSignal?.aborted).toBe(true)
+      expect(lease.validatePermissionDecision!(request)).toBe(false)
+    })
+    it('budgets declared names from the server prefix and keeps native names within budget', () => {
+      expect(antigravityDeclaredToolNameBudget('dsh')).toBe(ANTIGRAVITY_DECLARED_TOOL_NAME_MAX - 'mcp_dsh_'.length)
+      expect(antigravityDeclaredToolNameBudget('dshteam_0123456789abcdef')).toBe(35)
+    })
+
+    it('lists over-long tools under a stable alias and maps calls, permissions and display back to the native name', async () => {
+      const owner = new Context()
+      cleanups.push(() => owner.fiber.dispose())
+      const agent = { id: 'agy-alias-agent', inbox: { nextStep: [], nextTurn: [] } }
+      const longName = 'mcp__hotmail__get-mail-attachment-content'
+      const definitions = new Map(
+        [longName, 'short_tool', 'mcp__hotmail__list-mail-attachments'].map((name) => [
+          name,
+          { name, description: `does ${name}`, parameters: { type: 'object' as const, properties: {} } },
+        ]),
+      )
+      const tools = {
+        get: (name: string) => definitions.get(name),
+        executable: (name: string) => definitions.get(name),
+      }
+      owner.provide('tools', tools as never)
+      const ctx = {
+        inject: owner.inject.bind(owner),
+        get: (name: string) =>
+          name === 'tools'
+            ? tools
+            : name === 'agents'
+              ? { get: (id: string) => (id === agent.id ? agent : undefined) }
+              : undefined,
+        on: () => () => undefined,
+      } as unknown as Context
+
+      // A 20-character server name leaves a 39-character budget: only the 40-character name exceeds it.
+      const lease = await createDshToolBridge(
+        ctx,
+        agent.id,
+        { mcpCapabilities: { http: true } },
+        'antigravity',
+        [...definitions.values()],
+        undefined,
+        { serverName: 'dsh_0123456789abcdef' },
+      )
+      if (lease === undefined) throw new Error('Expected Antigravity bridge lease')
+      cleanups.push(() => lease.close())
+      const serverName = lease.httpEndpoint!.name
+      expect(serverName).toBe('dsh_0123456789abcdef')
+      lease.beginPrompt(new AbortController().signal)
+
+      const rpc = async (method: string, params: Record<string, unknown> = {}) => {
+        const response = await fetch(lease.httpEndpoint!.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        })
+        const text = await response.text()
+        const data = text
+          .split('\n')
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => JSON.parse(line.slice(5).trim()))
+          .find((message) => message.id === 1)
+        return data ?? JSON.parse(text)
+      }
+
+      const listed = (await rpc('tools/list')).result.tools as Array<{ name: string; description: string }>
+      const byName = new Map(listed.map((tool) => [tool.name, tool]))
+      expect(listed).toHaveLength(3)
+      // Names within budget are untouched, including one that exactly fills 64 characters.
+      expect(byName.has('short_tool')).toBe(true)
+      expect(byName.has('mcp__hotmail__list-mail-attachments')).toBe(true)
+      expect(byName.has(longName)).toBe(false)
+      const alias = listed.find((tool) => tool.description.startsWith(`[DSH tool: ${longName}]`))!.name
+      expect(alias).toMatch(/^dsh_x_[0-9a-f]{10,}$/)
+      expect(`mcp_${serverName}_${alias}`.length).toBeLessThanOrEqual(ANTIGRAVITY_DECLARED_TOOL_NAME_MAX)
+
+      // A native-length Antigravity would reject the unaliased name; ours is declared.
+      expect(`mcp_${serverName}_${longName}`.length).toBeGreaterThan(ANTIGRAVITY_DECLARED_TOOL_NAME_MAX)
+
+      // The alias is stable across a rebuilt bridge (same name -> same alias).
+      const rebuilt = await createDshToolBridge(
+        ctx,
+        agent.id,
+        { mcpCapabilities: { http: true } },
+        'antigravity',
+        [...definitions.values()],
+        undefined,
+        { serverName },
+      )
+      if (rebuilt === undefined) throw new Error('Expected rebuilt bridge lease')
+      cleanups.push(() => rebuilt.close())
+
+      const lazyCall: acp.ToolCallUpdate = {
+        toolCallId: 'alias-1',
+        name: 'call_mcp_tool',
+        title: `MCP Tool ${alias}`,
+        rawInput: { ServerName: serverName, ToolName: alias, Arguments: { id: 'a1' } },
+      }
+      expect(lease.presentTool!(lazyCall)).toMatchObject({ name: longName, rawInput: { id: 'a1' } })
+      const inspection = await lease.inspectPermission!({
+        sessionId: 'acp',
+        toolCall: lazyCall,
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      })
+      expect(inspection).toMatchObject({
+        reason: 'approval-required',
+        toolName: longName,
+        identitySource: 'antigravity-deferred-input',
+      })
+
+      // tools/call resolves the alias to the admitted tool instead of reporting it unavailable.
+      const unknown = await rpc('tools/call', { name: 'dsh_x_0000000000', arguments: {} })
+      expect(JSON.stringify(unknown)).toContain('ACP_TEAM_TOOL_UNAVAILABLE')
+      const viaAlias = await rpc('tools/call', { name: alias, arguments: { id: 'a1' } })
+      expect(JSON.stringify(viaAlias)).not.toContain('ACP_TEAM_TOOL_UNAVAILABLE')
+    })
+
+    it('keeps native tool names for other Agents and for Antigravity without a pinned name', async () => {
+      const owner = new Context()
+      cleanups.push(() => owner.fiber.dispose())
+      const agent = { id: 'agy-plain-agent', inbox: { nextStep: [], nextTurn: [] } }
+      const longName = 'mcp__hotmail__get-mail-attachment-content'
+      const definitions = new Map(
+        [longName].map((name) => [
+          name,
+          { name, description: name, parameters: { type: 'object' as const, properties: {} } },
+        ]),
+      )
+      const tools = {
+        get: (name: string) => definitions.get(name),
+        executable: (name: string) => definitions.get(name),
+      }
+      owner.provide('tools', tools as never)
+      const ctx = {
+        inject: owner.inject.bind(owner),
+        get: (name: string) =>
+          name === 'tools'
+            ? tools
+            : name === 'agents'
+              ? { get: (id: string) => (id === agent.id ? agent : undefined) }
+              : undefined,
+        on: () => () => undefined,
+      } as unknown as Context
+      const lease = await createDshToolBridge(ctx, agent.id, { mcpCapabilities: { http: true } }, 'antigravity', [
+        ...definitions.values(),
+      ])
+      if (lease === undefined) throw new Error('Expected bridge lease')
+      cleanups.push(() => lease.close())
+      expect(lease.httpEndpoint!.name).toMatch(/^dshteam_[0-9a-f]{16}$/)
+      const response = await fetch(lease.httpEndpoint!.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      })
+      const text = await response.text()
+      expect(text).toContain(`"name":"${longName}"`)
+      expect(text).not.toContain('dsh_x_')
     })
   })
 })
