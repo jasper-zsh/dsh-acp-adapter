@@ -5,6 +5,14 @@ import { acpLaunchEnvironment } from '../../domain/session/launch-fingerprint.ts
 import { buildAcpSpawnPlan } from '../../domain/policy/sandbox.ts'
 import type { AcpMcpHttpEndpoint } from '../../runtime/session/mcp-lease.ts'
 import type { AcpRuntimeLaunch } from '../../runtime/session/session-runtime.ts'
+import {
+  ANTIGRAVITY_DEFAULT_AGENT_PROMPT,
+  ANTIGRAVITY_MANAGED_AGENT_NAME,
+  ANTIGRAVITY_MANAGED_AGENT_TOOLS,
+  ANTIGRAVITY_PRE_TOOL_MATCHER,
+} from '../../agents/antigravity.ts'
+import { HOOK_APPROVAL_DEADLINE_MS } from '../../runtime/process/agy-hook-wire.ts'
+import { openAgyHookWorkspace } from '../../runtime/process/agy-hook-workspace.ts'
 import { prepareAgyMcpHomeLaunch, withoutAgyGeminiDir } from '../../runtime/process/agy-mcp-home.ts'
 import { prepareAgyPreToolUseLaunch } from '../../runtime/process/agy-pre-tool-use.ts'
 
@@ -46,6 +54,10 @@ export interface AgyConfigMcpDeliveryOptions {
   readonly endpoint: AcpMcpHttpEndpoint
   /** Resolves the session's persistent isolated home; rejects when none can be allocated. */
   readonly resolveHomeDir: () => Promise<string>
+  /** DSH assembled system prompt delivered as the managed custom agent's system prompt body. */
+  readonly systemPrompt?: string
+  /** When true, mount the DSH PreToolUse/PostToolUse governance hook workspace and disable agy's own prompts. */
+  readonly nativeGovernance?: boolean
 }
 
 /** Antigravity has no fallback delivery: session-injected `mcpServers` are truncated by the CLI. */
@@ -77,7 +89,17 @@ export async function prepareAgentLaunch(
   let spawnPlan: AcpRuntimeLaunch['spawnPlan'] = plan
   const closers: Array<() => Promise<void>> = []
   try {
-    if (hook !== undefined) {
+    const useNativeGovernanceHook =
+      runtime === 'antigravity' && configMcp?.nativeGovernance === true && hook !== undefined
+    if (useNativeGovernanceHook) {
+      const hookLaunch = await openAgyHookWorkspace(spawnPlan.argv, spawnPlan.env, hook.onPreToolUse, {
+        matcher: ANTIGRAVITY_PRE_TOOL_MATCHER,
+        postToolUseMatcher: '^run_command$',
+        deadlineMs: HOOK_APPROVAL_DEADLINE_MS,
+      })
+      spawnPlan = hookLaunch
+      closers.push(hookLaunch.close)
+    } else if (hook !== undefined) {
       const hookLaunch = await prepareAgyPreToolUseLaunch({ ...hook, argv: spawnPlan.argv, env: spawnPlan.env })
       // Only the verified CLI receives the private hook endpoint. Host terminals
       // and filesystem handlers still inherit the profile's original environment.
@@ -92,11 +114,21 @@ export async function prepareAgentLaunch(
       // config home the session cannot start.
       if (configMcp === undefined) throw new Error(ANTIGRAVITY_CONFIG_MCP_REQUIRED)
       const homeDir = await configMcp.resolveHomeDir()
+      const managedAgent =
+        configMcp.nativeGovernance === true
+          ? {
+              name: ANTIGRAVITY_MANAGED_AGENT_NAME,
+              tools: ANTIGRAVITY_MANAGED_AGENT_TOOLS,
+              systemPrompt: configMcp.systemPrompt ?? ANTIGRAVITY_DEFAULT_AGENT_PROMPT,
+            }
+          : undefined
       const mcpHome = await prepareAgyMcpHomeLaunch({
         argv: spawnPlan.argv,
         env: spawnPlan.env,
         homeDir,
         endpoint: configMcp.endpoint,
+        ...(managedAgent === undefined ? {} : { managedAgent }),
+        ...(useNativeGovernanceHook ? { disableNativePermissions: true } : {}),
       })
       spawnPlan = { argv: mcpHome.argv, env: mcpHome.env }
       closers.push(mcpHome.close)
@@ -105,6 +137,9 @@ export async function prepareAgentLaunch(
         env: plan.env,
         spawnPlan,
         mcpDeliveredViaConfig: true,
+        ...(mcpHome.systemPromptDeliveredViaConfig === undefined
+          ? {}
+          : { systemPromptDeliveredViaConfig: mcpHome.systemPromptDeliveredViaConfig }),
         waitUntilMcpReady: mcpHome.waitUntilMcpReady,
         close: async () => {
           await Promise.allSettled(closers.map((close) => close()))

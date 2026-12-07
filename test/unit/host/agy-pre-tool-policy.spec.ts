@@ -1,3 +1,6 @@
+import { mkdtemp, mkdir, rm, symlink } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createScope } from '@deepseek-ai/dsh-scope'
@@ -204,5 +207,136 @@ it('returns Antigravity approval to its native owner after replacing an opted-in
     expect(records[1]?.data).toMatchObject({ decisionVia: 'native-approval', selectedOptionKind: 'reject_once' })
   } finally {
     await scope.close()
+  }
+})
+
+it('governs Antigravity native write_file, edit_file and run_command through DSH sandboxPolicy, sandbox.confine and approval', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-agy-gov-'))
+  const workspace = join(root, 'workspace')
+  const outside = join(homedir(), '.dsh-agy-outside-probe')
+  await mkdir(workspace, { recursive: true })
+  await symlink(outside, join(workspace, 'escape-link'))
+
+  const ctx = new Context()
+  contexts.push(ctx)
+  await ctx.plugin(AcpPermissionPolicy)
+  const session = Session.create(SessionId('pre-tool-gov'))
+  const agent = { ctx, session, id: session.id, status: 'running' } as Agent
+  ctx.provide('agents', { get: () => agent } as never)
+
+  let mode: 'read-only' | 'workspace-write' | 'danger-full-access' = 'workspace-write'
+  ctx.provide('sandboxPolicy', {
+    resolve: () => ({ mode, workspaceRoot: workspace }),
+  } as never)
+
+  const confine = vi.fn(async (argv: readonly string[]) => ({
+    argv: ['/usr/bin/sandbox-exec', '-p', '(version 1)', '--', ...argv],
+    enforcement: 'full' as const,
+    denialSignatures: ['operation not permitted'],
+    runnerFailureRules: [],
+  }))
+  ctx.provide('sandbox', { confine } as never)
+
+  const approvalRequest = vi.fn(async () => 'rejected' as 'allowed-once' | 'rejected')
+  ctx.provide('approval', { request: approvalRequest } as never)
+
+  const append = vi.fn(async (_event: AcpPreToolDenialAuditData) => {})
+  const handlers = agyPreToolPolicy(ctx, session.id, append, { nativeGovernance: true })
+  const signal = new AbortController().signal
+
+  try {
+    expect(handlers.hasAgyPreToolPolicy!()).toBe(true)
+
+    // 1. workspace-write allows writes inside workspace without prompting.
+    const insideWrite = await handlers.onAgyPreToolUse!(
+      'acp-1',
+      { toolCallId: 'w-1', kind: 'edit', rawInput: { Path: join(workspace, 'ok.txt') } },
+      signal,
+      { sessionId: 'acp-1', cwd: workspace, toolName: 'write_file', args: { Path: join(workspace, 'ok.txt') } },
+    )
+    expect(insideWrite).toEqual({ decision: 'delegate' })
+    expect(approvalRequest).not.toHaveBeenCalled()
+
+    // 2. workspace-write blocks symlink escape outside workspace unless DSH approval grants once.
+    const escapeWrite = await handlers.onAgyPreToolUse!(
+      'acp-1',
+      { toolCallId: 'w-2', kind: 'edit', rawInput: { Path: join(workspace, 'escape-link', 'new.txt') } },
+      signal,
+      {
+        sessionId: 'acp-1',
+        cwd: workspace,
+        toolName: 'write_file',
+        args: { Path: join(workspace, 'escape-link', 'new.txt') },
+      },
+    )
+    expect(escapeWrite).toMatchObject({ decision: 'deny' })
+    expect(approvalRequest).toHaveBeenCalledTimes(1)
+    expect(append).toHaveBeenCalledTimes(1)
+
+    // 3. read-only escalates edit_file through DSH approval; allowed-once delegates.
+    mode = 'read-only'
+    approvalRequest.mockResolvedValueOnce('allowed-once')
+    const approvedEdit = await handlers.onAgyPreToolUse!(
+      'acp-1',
+      { toolCallId: 'e-1', kind: 'edit', rawInput: { Path: join(workspace, 'ok.txt') } },
+      signal,
+      { sessionId: 'acp-1', cwd: workspace, toolName: 'edit_file', args: { Path: join(workspace, 'ok.txt') } },
+    )
+    expect(approvedEdit).toEqual({ decision: 'delegate' })
+    expect(approvalRequest).toHaveBeenCalledTimes(2)
+
+    // 4. run_command under read-only/workspace-write is confined via ctx.sandbox.confine and returned as overwrite.
+    const confinedCmd = await handlers.onAgyPreToolUse!(
+      'acp-1',
+      { toolCallId: 'c-1', kind: 'execute', rawInput: { CommandLine: 'ls -la' } },
+      signal,
+      { sessionId: 'acp-1', cwd: workspace, toolName: 'run_command', args: { CommandLine: 'ls -la' } },
+    )
+    expect(confine).toHaveBeenCalledTimes(1)
+    expect(confinedCmd).toMatchObject({
+      decision: 'delegate',
+      overwrite: { CommandLine: expect.stringContaining('/usr/bin/sandbox-exec') },
+    })
+
+    // 5. When OS sandbox confinement fails, run_command fails closed via DSH approval.
+    confine.mockRejectedValueOnce(new Error('sandbox unavailable'))
+    approvalRequest.mockResolvedValueOnce('rejected')
+    const unconfinedDenied = await handlers.onAgyPreToolUse!(
+      'acp-1',
+      { toolCallId: 'c-2', kind: 'execute', rawInput: { CommandLine: 'rm -rf /tmp/x' } },
+      signal,
+      { sessionId: 'acp-1', cwd: workspace, toolName: 'run_command', args: { CommandLine: 'rm -rf /tmp/x' } },
+    )
+    expect(unconfinedDenied).toMatchObject({ decision: 'deny' })
+
+    // 6. danger-full-access delegates directly without sandbox.confine or approval.
+    mode = 'danger-full-access'
+    const fullCmd = await handlers.onAgyPreToolUse!(
+      'acp-1',
+      { toolCallId: 'c-3', kind: 'execute', rawInput: { CommandLine: 'echo full' } },
+      signal,
+      { sessionId: 'acp-1', cwd: workspace, toolName: 'run_command', args: { CommandLine: 'echo full' } },
+    )
+    expect(fullCmd).toEqual({ decision: 'delegate' })
+    expect(confine).toHaveBeenCalledTimes(2)
+
+    // 7. External dsh-acp/pre-tool-policy denial still takes precedence even in danger-full-access.
+    const remove = ctx.on('dsh-acp/pre-tool-policy', async () => ({
+      decision: 'deny-once',
+      reason: 'ORG-POLICY-42',
+    }))
+    try {
+      const orgDenied = await handlers.onAgyPreToolUse!(
+        'acp-1',
+        { toolCallId: 'c-4', kind: 'execute', rawInput: { CommandLine: 'echo blocked' } },
+        signal,
+        { sessionId: 'acp-1', cwd: workspace, toolName: 'run_command', args: { CommandLine: 'echo blocked' } },
+      )
+      expect(orgDenied).toMatchObject({ decision: 'deny', reason: expect.stringContaining('ORG-POLICY-42') })
+    } finally {
+      remove()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })

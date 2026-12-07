@@ -405,6 +405,8 @@ export interface AcpProfileRuntime {
   readonly acpSessionId?: string | undefined
   readonly agentInfo?: acp.Implementation | null | undefined
   readonly agentCapabilities?: acp.AgentCapabilities | undefined
+  /** Exact DSH host system prompt already delivered via managed agent config at launch. */
+  readonly deliveredSystemPrompt?: string | undefined
   /** Negotiated image input; absent when the owning connection is unavailable. */
   readonly inputImageSupported?: boolean | undefined
   readonly protocolVersion?: number | undefined
@@ -519,6 +521,7 @@ export class AcpProfileAdapter extends LlmAdapter {
   private readonly nextGenerations = new Map<string, number>()
   private readonly admittedToolSchemas = new Map<string, readonly ToolSchema[] | undefined>()
   private readonly admittedToolSchemaOwners = new Map<string, object>()
+  private readonly pendingLaunchSystemPrompts = new Map<string, string | undefined>()
   private readonly sessionControls: SessionControls<AcpProfileRuntime>
   private claudeDraftDegradationReported = false
   private projectionAdmissionClosed = false
@@ -590,7 +593,7 @@ export class AcpProfileAdapter extends LlmAdapter {
       schemas?: readonly ToolSchema[],
       mcp?: AcpMcpLeaseNaming,
     ) => Promise<import('../../runtime/session/mcp-lease.ts').AcpMcpLease | undefined>,
-    private readonly mcpKey?: (sessionId: string, schemas?: readonly ToolSchema[]) => unknown,
+    private readonly mcpKey?: (sessionId: string, schemas?: readonly ToolSchema[], wireProfile?: string) => unknown,
     private readonly controlsChanged?: (sessionId: string) => void,
     private readonly hostRoot?: Context,
     private readonly qwenTaskJobs?: (sessionId: string) => QwenTaskJobStarter | undefined,
@@ -2191,7 +2194,8 @@ export class AcpProfileAdapter extends LlmAdapter {
         let qwenPromptOptions: AcpPromptOptions = {}
         let qwenContextKey: string | undefined
         let qwenContextWillBeDelivered = true
-        let promptSystem: string | undefined
+        let promptSystem: string | undefined = hostSystemPrompt(options)
+        self.pendingLaunchSystemPrompts.set(sessionKey, promptSystem)
         // Capability negotiation is deliberately before session/new, restore,
         // WAL, or prompt. Invalid/unsupported input therefore cannot create an
         // ACP session or a durable dispatch record.
@@ -2235,7 +2239,13 @@ export class AcpProfileAdapter extends LlmAdapter {
           persistedRecovery = await durableSidecar.readRecoveryState(sessionKey as never)
           forceBlank = persistedRecovery?.lastUserAction === 'rebind-blank'
           const modelContextSnapshots = session?.currentModelContextSnapshots?.()
-          promptSystem = hostSystemPrompt(options)
+          if (
+            !forceBlank &&
+            runtime.deliveredSystemPrompt !== undefined &&
+            runtime.deliveredSystemPrompt === promptSystem
+          ) {
+            self.deliveredHostInstructions.set(runtime, promptSystem)
+          }
           const deliveredSystem = forceBlank ? undefined : self.deliveredHostInstructions.get(runtime)
           // A session that ACP never executed may already hold conversation:
           // another plugin answered this route, or an earlier turn failed
@@ -5031,7 +5041,9 @@ export class AcpProfileAdapter extends LlmAdapter {
     if (this.runtimes.get(key) !== runtime) return
     this.continuity.executionOwners.retain(key.slice(0, key.lastIndexOf(':')), runtime)
     this.runtimes.delete(key)
-    this.controlsChanged?.(key.slice(0, key.lastIndexOf(':')))
+    const sessionId = key.slice(0, key.lastIndexOf(':'))
+    if (!this.runtimeForSession(sessionId)) this.pendingLaunchSystemPrompts.delete(sessionId)
+    this.controlsChanged?.(sessionId)
     await runtime.close().catch(() => undefined)
   }
 
@@ -5319,7 +5331,7 @@ export class AcpProfileAdapter extends LlmAdapter {
       ...sessionCompatibilityOptions(runtime, profile),
       ...(this.mcpKey === undefined
         ? {}
-        : { mcpKey: () => this.mcpKey!(sessionId, this.admittedToolSchemas.get(sessionId)) }),
+        : { mcpKey: () => this.mcpKey!(sessionId, this.admittedToolSchemas.get(sessionId), runtime) }),
       ...(this.createMcpLease === undefined
         ? {}
         : {
@@ -5330,6 +5342,12 @@ export class AcpProfileAdapter extends LlmAdapter {
       // HTTP server and the written MCP configuration always agree.
       ...(runtime === 'antigravity' && this.createMcpLease !== undefined
         ? { resolveMcpServerName: () => resolveAgyMcpServerName({ env: process.env }) }
+        : {}),
+      ...(runtime === 'antigravity'
+        ? {
+            agyNativeGovernance: true,
+            resolveLaunchSystemPrompt: () => this.pendingLaunchSystemPrompts.get(sessionId),
+          }
         : {}),
       ...(this.log === undefined
         ? {}
@@ -5352,9 +5370,12 @@ export class AcpProfileAdapter extends LlmAdapter {
       subprocess: processSeam,
       ...(this.hostRoot !== undefined &&
       this.sidecar !== undefined &&
-      isAgyPreToolUseCandidate([profile.command, ...profile.args])
-        ? agyPreToolPolicy(this.hostRoot, sessionId as never, (data) =>
-            this.sidecar!.append(sessionId as never, { kind: 'permission', data }),
+      (runtime === 'antigravity' || isAgyPreToolUseCandidate([profile.command, ...profile.args]))
+        ? agyPreToolPolicy(
+            this.hostRoot,
+            sessionId as never,
+            (data) => this.sidecar!.append(sessionId as never, { kind: 'permission', data }),
+            { nativeGovernance: runtime === 'antigravity' },
           )
         : {}),
       cwd,
@@ -5367,7 +5388,7 @@ export class AcpProfileAdapter extends LlmAdapter {
             },
           }
         : {}),
-      prepareLaunch: (config, cwd, preToolUse, mcpEndpoint) =>
+      prepareLaunch: (config, cwd, preToolUse, mcpEndpoint, launchSystemPrompt) =>
         prepareAgentLaunch(
           runtime,
           config as AcpStubAgentConfig,
@@ -5385,6 +5406,8 @@ export class AcpProfileAdapter extends LlmAdapter {
             ? undefined
             : {
                 endpoint: mcpEndpoint,
+                nativeGovernance: true,
+                ...(launchSystemPrompt === undefined ? {} : { systemPrompt: launchSystemPrompt }),
                 resolveHomeDir: async () => {
                   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId) || sessionId.includes('..'))
                     throw new Error(

@@ -4,7 +4,11 @@ import { activityDiffsOf } from '../../contract/activity-diffs.ts'
 /** Complete presentation data, kept separately from bounded diagnostic JSON. */
 export const activityPresentationSchema = z.object({
   diffs: z.array(z.object({ path: z.string(), oldText: z.string().nullable(), newText: z.string() })).optional(),
-  plan: z.array(z.object({ content: z.string(), status: z.enum(['pending', 'in_progress', 'completed']) })).optional(),
+  plan: z
+    .array(
+      z.object({ content: z.string(), status: z.enum(['pending', 'in_progress', 'completed', 'skipped', 'failed']) }),
+    )
+    .optional(),
   unavailable: z.enum(['too-large', 'invalid']).optional(),
 })
 export type AcpActivityPresentation = z.infer<typeof activityPresentationSchema>

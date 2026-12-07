@@ -363,7 +363,11 @@ export interface AcpActivityView {
     readonly diffs?:
       readonly { readonly path: string; readonly oldText: string | null; readonly newText: string }[] | undefined
     readonly plan?:
-      readonly { readonly content: string; readonly status: 'pending' | 'in_progress' | 'completed' }[] | undefined
+      | readonly {
+          readonly content: string
+          readonly status: 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed'
+        }[]
+      | undefined
     readonly unavailable?: 'too-large' | 'invalid' | undefined
   }
   readonly contentIndex?: number

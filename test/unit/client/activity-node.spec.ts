@@ -274,6 +274,47 @@ describe('ACP activity conversation node', () => {
     expect(usesNativeActivityToolProjection({ kind: 'other', status: 'unfinished' })).toBe(false)
   })
 
+  it('renders all 5 Antigravity plan statuses (pending, in_progress, completed, skipped, failed) with summary counts', () => {
+    const planEntries = [
+      { content: 'Done task', status: 'completed' as const },
+      { content: 'Active task', status: 'in_progress' as const },
+      { content: 'Skipped task', status: 'skipped' as const },
+      { content: 'Failed task', status: 'failed' as const },
+      { content: 'Pending task', status: 'pending' as const },
+    ]
+    const rendered = JSON.stringify(
+      ActivityRow({
+        row: {
+          dshSessionId: 's',
+          ownerDshSessionId: 's',
+          promptAnchorMessageId: 'u',
+          activityId: 'plan-5',
+          activitySeq: 1,
+          revisionSeq: 1,
+          time: 1,
+          kind: 'plan',
+          status: 'completed',
+          presentation: 'Plan',
+          rawDetail: JSON.stringify(planEntries),
+          display: { plan: planEntries },
+        },
+        t: (key) => key,
+        openFile: () => {},
+        useDisclosure: () => ({ expanded: true, toggle: () => {}, setExpanded: () => {} }),
+      }),
+    )
+    expect(rendered).toContain('Done task')
+    expect(rendered).toContain('Active task')
+    expect(rendered).toContain('Skipped task')
+    expect(rendered).toContain('Failed task')
+    expect(rendered).toContain('Pending task')
+    expect(rendered).toContain('activity.status.skipped')
+    expect(rendered).toContain('activity.status.failed')
+    expect(rendered).toContain('activity.status.completed')
+    expect(rendered).toContain('activity.status.running')
+    expect(rendered).toContain('activity.status.pending')
+  })
+
   it('does not compare file sides from truncated legacy audit records', () => {
     const rendered = JSON.stringify(
       activityRowElement({
