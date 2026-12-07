@@ -23,7 +23,7 @@ import { acpConfigOptionsSnapshot } from '../../protocol/v1/config-options.ts'
 import type { AcpSessionNotification, AcpTerminalHandlers } from '../../protocol/v1/types.ts'
 import { waitWithin } from '../process/timeout.ts'
 import { AcpHostSettlementError } from './mcp-lease.ts'
-import type { AcpMcpLease } from './mcp-lease.ts'
+import type { AcpMcpHttpEndpoint, AcpMcpLease, AcpMcpLeaseNaming } from './mcp-lease.ts'
 import { discardPermissionResponse, type AcpPermissionFeedback } from '../../domain/policy/permissions.ts'
 import type { AcpPermissionCheck } from '../../domain/policy/permission-check.ts'
 import type { LiveDiagnosticTrace } from '../../contract/live-diagnostic-trace.ts'
@@ -125,6 +125,10 @@ export interface AcpRuntimeLaunch {
   readonly argv: readonly string[]
   readonly env: Record<string, string>
   readonly spawnPlan: AcpSpawnPlanView
+  /** True when the DSH MCP bridge was delivered via an isolated config directory instead of ACP `mcpServers`. */
+  readonly mcpDeliveredViaConfig?: boolean
+  /** Bounded readiness check for config-delivered MCP bridges before the first prompt. */
+  readonly waitUntilMcpReady?: (signal?: AbortSignal) => Promise<void>
   /** Release per-process customizations. Concurrent shutdown paths share the same result. */
   readonly close?: () => Promise<void>
 }
@@ -141,7 +145,14 @@ export interface AcpSessionRuntimeOptions {
   /** DSH session id used only by the opt-in live-test diagnostic observer. */
   readonly diagnosticDshSessionId?: string
   readonly mcpKey?: () => unknown
-  readonly createMcpLease?: (capabilities: acp.AgentCapabilities | undefined) => Promise<AcpMcpLease | undefined>
+  readonly createMcpLease?: (
+    capabilities: acp.AgentCapabilities | undefined,
+    naming?: AcpMcpLeaseNaming,
+  ) => Promise<AcpMcpLease | undefined>
+  /** Resolves the bridge server name before a `config-dir` lease starts. */
+  readonly resolveMcpServerName?: () => Promise<string>
+  /** How this Agent receives the local DSH MCP bridge (`config-dir` pre-starts HTTP before spawn). */
+  readonly mcpDeliveryMode?: 'acp-session' | 'config-dir'
   readonly profileId: string
   /** Explicit runtime-bound gate for Claude's private draft extension. */
   readonly enableClaudeDraftSubagents?: boolean
@@ -153,6 +164,7 @@ export interface AcpSessionRuntimeOptions {
     config: AcpRuntimeConfig,
     cwd: string,
     preToolUse?: (input: AgyPreToolUseInput, signal: AbortSignal) => Promise<AgyPreToolUseReply>,
+    mcpEndpoint?: AcpMcpHttpEndpoint,
   ) => Promise<AcpRuntimeLaunch>
   /** Optional host capability handlers, created after the native launch environment is known. */
   readonly createFileSystemHandlers?: (context: {
@@ -873,7 +885,7 @@ export class AcpSessionRuntime {
     if (connection === undefined) throw new Error('ACP connection is not started')
     assertBoundAgent(binding, connection.agentInfo, connection.protocolVersion)
     const caps = connection.agentCapabilities
-    const mcpServers = this.mcpLease?.servers ?? []
+    const mcpServers = this.sessionMcpServers()
     const rpcOptions = signal === undefined ? {} : { signal }
     this.replayHandler = onReplay
     this.restoringSessionId = binding.agentSessionId
@@ -889,6 +901,7 @@ export class AcpSessionRuntime {
         )
         this.applySessionSnapshot(response)
         this.sessionId = binding.agentSessionId
+        await this.waitForConfigDeliveredMcp(signal)
         return 'resumed'
       }
       if (caps?.loadSession !== true) {
@@ -901,6 +914,7 @@ export class AcpSessionRuntime {
       )
       this.applySessionSnapshot(response)
       this.sessionId = binding.agentSessionId
+      await this.waitForConfigDeliveredMcp(signal)
       return 'loaded'
     } finally {
       this.replayHandler = undefined
@@ -932,7 +946,7 @@ export class AcpSessionRuntime {
     await this.initialize(signal)
     const connection = this.connection
     if (connection === undefined) throw new Error('ACP connection is not started')
-    const mcpServers = this.mcpLease?.servers ?? []
+    const mcpServers = this.sessionMcpServers()
     try {
       if (!supportsFork(connection.agentCapabilities)) throw new AcpForkPreDispatchError('ACP_FORK_UNSUPPORTED')
       if (expected?.protocolVersion !== undefined && connection.protocolVersion !== expected.protocolVersion)
@@ -962,6 +976,7 @@ export class AcpSessionRuntime {
       }
       this.applySessionSnapshot(response)
       this.sessionId = response.sessionId
+      await this.waitForConfigDeliveredMcp(signal)
       return response
     } catch (error) {
       await this.close().catch(() => undefined)
@@ -1504,7 +1519,7 @@ export class AcpSessionRuntime {
     this.sessionCreation = creation
     try {
       const session = await connection.newSession(
-        { cwd: this.options.cwd, mcpServers: this.mcpLease?.servers ?? [] },
+        { cwd: this.options.cwd, mcpServers: this.sessionMcpServers() },
         { signal: setupSignal },
       )
       setupSignal.throwIfAborted()
@@ -1521,6 +1536,7 @@ export class AcpSessionRuntime {
       this.applySessionSnapshot(session)
       this.sessionId = session.sessionId
       this.deliveredMcpInstructions = null
+      await this.waitForConfigDeliveredMcp(setupSignal)
     } catch (error) {
       if (this.connection === connection && this.connectionAbort === connectionAbort)
         await (starting.cleanup ??= this.closeResources(connection, this.mcpLease, this.launch, connectionAbort)).catch(
@@ -1566,6 +1582,34 @@ export class AcpSessionRuntime {
     creation.updates.set(notification.sessionId, staged)
   }
 
+  private sessionMcpServers(): readonly acp.McpServer[] {
+    return this.launch?.mcpDeliveredViaConfig === true ? [] : (this.mcpLease?.servers ?? [])
+  }
+
+  private async waitForConfigDeliveredMcp(signal?: AbortSignal): Promise<void> {
+    if (this.launch?.mcpDeliveredViaConfig !== true) return
+    const waiters: Array<Promise<void>> = []
+    const timeoutController = new AbortController()
+    const timer = setTimeout(() => timeoutController.abort(), 5_000)
+    const signals = [
+      timeoutController.signal,
+      ...(this.connectionAbort === undefined ? [] : [this.connectionAbort.signal]),
+      ...(signal === undefined ? [] : [signal]),
+    ]
+    const readySignal = AbortSignal.any(signals)
+    try {
+      if (this.mcpLease?.waitForInitialDiscovery !== undefined) {
+        waiters.push(this.mcpLease.waitForInitialDiscovery(readySignal))
+      }
+      if (this.launch.waitUntilMcpReady !== undefined) {
+        waiters.push(this.launch.waitUntilMcpReady(readySignal))
+      }
+      if (waiters.length > 0) await Promise.allSettled(waiters)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   private async createConnection(starting: RuntimeStartup, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted()
     // Teardown can arrive while prepareLaunch/initialize is still pending.
@@ -1576,21 +1620,40 @@ export class AcpSessionRuntime {
     const setupSignal =
       signal === undefined ? connectionAbort.signal : AbortSignal.any([signal, connectionAbort.signal])
     const policyAtLaunch = this.options.hasAgyPreToolPolicy?.() === true
-    const launch = await this.options.prepareLaunch(
-      this.options.config,
-      this.options.cwd,
-      policyAtLaunch
-        ? (input, transportSignal) =>
-            this.handleAgyPreToolUse(input, AbortSignal.any([connectionAbort.signal, transportSignal]))
-        : undefined,
-    )
+    const usePreSpawnMcp = this.options.mcpDeliveryMode === 'config-dir' && this.options.createMcpLease !== undefined
+    let preMcpKey: unknown
+    let preLease: AcpMcpLease | undefined
+    if (usePreSpawnMcp) {
+      preMcpKey = this.options.mcpKey?.()
+      // The name is resolved once so the HTTP server and the configuration file
+      // written for the Agent cannot disagree.
+      const serverName = await this.options.resolveMcpServerName?.()
+      preLease = await this.options.createMcpLease!(undefined, serverName === undefined ? undefined : { serverName })
+    }
+    let launch: AcpRuntimeLaunch
+    try {
+      setupSignal.throwIfAborted()
+      launch = await this.options.prepareLaunch(
+        this.options.config,
+        this.options.cwd,
+        policyAtLaunch
+          ? (input, transportSignal) =>
+              this.handleAgyPreToolUse(input, AbortSignal.any([connectionAbort.signal, transportSignal]))
+          : undefined,
+        preLease?.httpEndpoint,
+      )
+    } catch (error) {
+      await preLease?.close().catch(() => undefined)
+      throw error
+    }
     try {
       setupSignal.throwIfAborted()
       this.launch = launch
       this.preToolPolicyAtLaunch = policyAtLaunch
-      await this.startPreparedConnection(starting, setupSignal, launch)
+      await this.startPreparedConnection(starting, setupSignal, launch, preLease, preMcpKey)
     } catch (error) {
       if (this.launch === launch) this.launch = undefined
+      if (this.mcpLease === undefined && preLease !== undefined) await preLease.close().catch(() => undefined)
       // A concurrent close can precede prepareLaunch acquiring its resources.
       // The startup owner still releases them before close() can finish.
       await launch.close?.()
@@ -1602,6 +1665,8 @@ export class AcpSessionRuntime {
     starting: RuntimeStartup,
     setupSignal: AbortSignal,
     launch: AcpRuntimeLaunch,
+    preLease?: AcpMcpLease,
+    preMcpKey?: unknown,
   ): Promise<void> {
     const connectionAbort = starting.controller
     const spec: AcpConnectionSpec = {
@@ -1712,15 +1777,21 @@ export class AcpSessionRuntime {
     try {
       await connection.initialize({ signal: setupSignal })
       setupSignal.throwIfAborted()
-      this.mcpKey = this.options.mcpKey?.()
-      this.mcpLease = await this.options.createMcpLease?.(connection.agentCapabilities)
+      if (preLease !== undefined) {
+        preLease.updateCapabilities?.(connection.agentCapabilities)
+        this.mcpKey = preMcpKey
+        this.mcpLease = preLease
+      } else {
+        this.mcpKey = this.options.mcpKey?.()
+        this.mcpLease = await this.options.createMcpLease?.(connection.agentCapabilities)
+      }
       setupSignal.throwIfAborted()
       this.connection = connection
       this.verifiedReviewConnection = verifiedOrigin ? connection : undefined
       this.connectionAbort = connectionAbort
     } catch (error) {
       await connection.close().catch(() => undefined)
-      await this.mcpLease?.close().catch(() => undefined)
+      await (this.mcpLease ?? preLease)?.close().catch(() => undefined)
       this.mcpLease = undefined
       this.launch = undefined
       throw error

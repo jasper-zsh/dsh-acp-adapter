@@ -16,6 +16,7 @@ export interface AcpPermissionCheck {
     | 'devin-meta'
     | 'devin-title'
     | 'antigravity-meta'
+    | 'antigravity-deferred-input'
     | 'antigravity-title'
   readonly structuredIdentityPresent?: boolean
   readonly titleMatchesCurrentTool?: boolean

@@ -798,8 +798,8 @@ export async function installInstalledProfileRegistry(
                 },
             (message, fields) => log.warn(message, fields ?? { operation: 'claude-draft-subagent-capability' }),
             (sessionId) => resolveTerminalJobs(ctx, sessionId),
-            (sessionId, capabilities, wireProfile, schemas) =>
-              createDshToolBridge(ctx, sessionId, capabilities, wireProfile, schemas, readToolAdmission),
+            (sessionId, capabilities, wireProfile, schemas, naming) =>
+              createDshToolBridge(ctx, sessionId, capabilities, wireProfile, schemas, readToolAdmission, naming),
             (sessionId, schemas) => toolBridgeKey(ctx, sessionId, schemas),
             controlsChanged,
             ctx.root,

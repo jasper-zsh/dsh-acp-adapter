@@ -3,7 +3,9 @@
 import type { AcpAgentId, AcpStubAgentConfig } from '../../contract/agent-config.ts'
 import { acpLaunchEnvironment } from '../../domain/session/launch-fingerprint.ts'
 import { buildAcpSpawnPlan } from '../../domain/policy/sandbox.ts'
+import type { AcpMcpHttpEndpoint } from '../../runtime/session/mcp-lease.ts'
 import type { AcpRuntimeLaunch } from '../../runtime/session/session-runtime.ts'
+import { prepareAgyMcpHomeLaunch, withoutAgyGeminiDir } from '../../runtime/process/agy-mcp-home.ts'
 import { prepareAgyPreToolUseLaunch } from '../../runtime/process/agy-pre-tool-use.ts'
 
 /** Python falls back to OS proxy settings only when no environment proxy wins. */
@@ -40,10 +42,21 @@ function loopbackEnvironment(env: Record<string, string>, hosts: readonly string
   return { ...env, NO_PROXY: noProxy, no_proxy: noProxy }
 }
 
+export interface AgyConfigMcpDeliveryOptions {
+  readonly endpoint: AcpMcpHttpEndpoint
+  /** Resolves the session's persistent isolated home; rejects when none can be allocated. */
+  readonly resolveHomeDir: () => Promise<string>
+}
+
+/** Antigravity has no fallback delivery: session-injected `mcpServers` are truncated by the CLI. */
+export const ANTIGRAVITY_CONFIG_MCP_REQUIRED =
+  'ACP_ANTIGRAVITY_CONFIG_MCP_REQUIRED: Antigravity sessions need the config-directory MCP bridge, which requires the adapter sidecar store.'
+
 export async function prepareAgentLaunch(
   runtime: AcpAgentId | undefined,
   config: AcpStubAgentConfig,
   hook?: Pick<Parameters<typeof prepareAgyPreToolUseLaunch>[0], 'cwd' | 'onPreToolUse' | 'resolveExecutable'>,
+  configMcp?: AgyConfigMcpDeliveryOptions,
 ): Promise<AcpRuntimeLaunch> {
   let env = await acpLaunchEnvironment({ config })
   // Discovery can initialize this process before MCP tools become available;
@@ -61,11 +74,57 @@ export async function prepareAgentLaunch(
     argv: [config.command, ...config.args],
     env,
   })
-  if (hook !== undefined) {
-    const launch = await prepareAgyPreToolUseLaunch({ ...hook, argv: plan.argv, env: plan.env })
-    // Only the verified CLI receives the private hook endpoint. Host terminals
-    // and filesystem handlers still inherit the profile's original environment.
-    if (launch !== undefined) return { argv: plan.argv, env: plan.env, spawnPlan: launch, close: launch.close }
+  let spawnPlan: AcpRuntimeLaunch['spawnPlan'] = plan
+  const closers: Array<() => Promise<void>> = []
+  try {
+    if (hook !== undefined) {
+      const hookLaunch = await prepareAgyPreToolUseLaunch({ ...hook, argv: spawnPlan.argv, env: spawnPlan.env })
+      // Only the verified CLI receives the private hook endpoint. Host terminals
+      // and filesystem handlers still inherit the profile's original environment.
+      if (hookLaunch !== undefined) {
+        spawnPlan = hookLaunch
+        closers.push(hookLaunch.close)
+      }
+    }
+    if (runtime === 'antigravity') {
+      // Antigravity never falls back to ACP `mcpServers`: the CLI forces every
+      // tool eager and silently drops what does not fit. Without an isolated
+      // config home the session cannot start.
+      if (configMcp === undefined) throw new Error(ANTIGRAVITY_CONFIG_MCP_REQUIRED)
+      const homeDir = await configMcp.resolveHomeDir()
+      const mcpHome = await prepareAgyMcpHomeLaunch({
+        argv: spawnPlan.argv,
+        env: spawnPlan.env,
+        homeDir,
+        endpoint: configMcp.endpoint,
+      })
+      spawnPlan = { argv: mcpHome.argv, env: mcpHome.env }
+      closers.push(mcpHome.close)
+      return {
+        argv: withoutAgyGeminiDir(plan.argv),
+        env: plan.env,
+        spawnPlan,
+        mcpDeliveredViaConfig: true,
+        waitUntilMcpReady: mcpHome.waitUntilMcpReady,
+        close: async () => {
+          await Promise.allSettled(closers.map((close) => close()))
+        },
+      }
+    }
+  } catch (error) {
+    await Promise.allSettled(closers.map((close) => close()))
+    throw error
   }
-  return { argv: plan.argv, env: plan.env, spawnPlan: plan }
+  return {
+    argv: plan.argv,
+    env: plan.env,
+    spawnPlan,
+    ...(closers.length === 0
+      ? {}
+      : {
+          close: async () => {
+            await Promise.allSettled(closers.map((close) => close()))
+          },
+        }),
+  }
 }
