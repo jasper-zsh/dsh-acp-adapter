@@ -12,6 +12,7 @@ import { isOpenCodeChildPermission } from '../../agents/opencode.ts'
 import { AcpClientConnection, supportsFork } from '../../protocol/v1/connection.ts'
 import type { AcpConnectionSpec, AcpSpawnPlanView } from '../process/types.ts'
 import type { SubprocessSeam } from '../process/subprocess.ts'
+import { ANTIGRAVITY_PRE_TOOL_GOVERNED_SET } from '../../agents/antigravity.ts'
 import type { AgyPreToolUseInput, AgyPreToolUseReply } from '../process/agy-pre-tool-use.ts'
 import { AgyPreToolCalls } from './agy-pre-tool.ts'
 import { HOOK_UNAVAILABLE } from '../process/agy-hook-wire.ts'
@@ -132,6 +133,8 @@ export interface AcpRuntimeLaunch {
   readonly spawnPlan: AcpSpawnPlanView
   /** True when the DSH MCP bridge was delivered via an isolated config directory instead of ACP `mcpServers`. */
   readonly mcpDeliveredViaConfig?: boolean
+  /** Exact DSH host system prompt written into the Agent's managed config before launch. */
+  readonly systemPromptDeliveredViaConfig?: string
   /** Bounded readiness check for config-delivered MCP bridges before the first prompt. */
   readonly waitUntilMcpReady?: (signal?: AbortSignal) => Promise<void>
   /** Release per-process customizations. Concurrent shutdown paths share the same result. */
@@ -165,11 +168,16 @@ export interface AcpSessionRuntimeOptions {
   readonly subprocess: SubprocessSeam
   readonly cwd: string
   readonly verifyReviewOrigin?: () => Promise<boolean>
+  /** Resolves the DSH assembled system prompt for config-delivered custom agent definitions. */
+  readonly resolveLaunchSystemPrompt?: () => string | undefined
+  /** Enables DSH sandbox/approval governance over Antigravity native tools via PreToolUse hooks. */
+  readonly agyNativeGovernance?: boolean
   readonly prepareLaunch: (
     config: AcpRuntimeConfig,
     cwd: string,
     preToolUse?: (input: AgyPreToolUseInput, signal: AbortSignal) => Promise<AgyPreToolUseReply>,
     mcpEndpoint?: AcpMcpHttpEndpoint,
+    launchSystemPrompt?: string,
   ) => Promise<AcpRuntimeLaunch>
   /** Optional host capability handlers, created after the native launch environment is known. */
   readonly createFileSystemHandlers?: (context: {
@@ -195,6 +203,7 @@ export interface AcpSessionRuntimeOptions {
     sessionId: string,
     call: acp.ToolCallUpdate,
     signal: AbortSignal,
+    hookInput?: AgyPreToolUseInput,
   ) => Promise<AgyPreToolUseReply>
   /** Host-owned form elicitation bridge; URL elicitation is intentionally not advertised. */
   readonly onElicitationRequest?: (
@@ -590,6 +599,9 @@ export class AcpSessionRuntime {
   }
   get agentCapabilities(): acp.AgentCapabilities | undefined {
     return (this.connection ?? this.agentTurnFailure?.turn.connection)?.agentCapabilities
+  }
+  get deliveredSystemPrompt(): string | undefined {
+    return this.launch?.systemPromptDeliveredViaConfig
   }
   /** Positive image-input proof belongs to the current live connection only. */
   get inputImageSupported(): boolean | undefined {
@@ -1663,6 +1675,7 @@ export class AcpSessionRuntime {
               this.handleAgyPreToolUse(input, AbortSignal.any([connectionAbort.signal, transportSignal]))
           : undefined,
         preLease?.httpEndpoint,
+        this.options.resolveLaunchSystemPrompt?.(),
       )
     } catch (error) {
       await preLease?.close().catch(() => undefined)
@@ -2341,8 +2354,14 @@ export class AcpSessionRuntime {
     const info = this.connection?.agentInfo
     const snapshots = this.promptToolSnapshots
     const evaluate = this.options.onAgyPreToolUse
-    if (input.toolName !== 'run_command') return { decision: 'delegate' }
-    if (!evaluate || info?.name !== 'Antigravity ACP Server' || info.version !== '1.5.12') return HOOK_UNAVAILABLE
+    const nativeGovernance = this.options.agyNativeGovernance === true
+    if (nativeGovernance) {
+      if (!ANTIGRAVITY_PRE_TOOL_GOVERNED_SET.has(input.toolName)) return { decision: 'delegate' }
+      if (!evaluate || info?.name !== 'Antigravity ACP Server') return HOOK_UNAVAILABLE
+    } else {
+      if (input.toolName !== 'run_command') return { decision: 'delegate' }
+      if (!evaluate || info?.name !== 'Antigravity ACP Server' || info.version !== '1.5.12') return HOOK_UNAVAILABLE
+    }
     const promptSignal = this.permissionSignal()
     if (!this.promptActive || !snapshots || !promptSignal || input.sessionId !== this.sessionId || !input.cwd)
       return HOOK_UNAVAILABLE
@@ -2354,7 +2373,9 @@ export class AcpSessionRuntime {
         return HOOK_UNAVAILABLE
       }
     }
-    return this.preToolCalls.decide(input, snapshots, signal, evaluate)
+    return this.preToolCalls.decide(input, snapshots, signal, evaluate, {
+      allowSyntheticCall: nativeGovernance,
+    })
   }
 
   private async handlePermissionRequest(params: acp.RequestPermissionRequest): Promise<acp.RequestPermissionResponse> {

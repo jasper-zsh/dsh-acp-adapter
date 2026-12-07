@@ -151,4 +151,54 @@ describe('official agy PreToolUse bridge', () => {
       await lease.close()
     }
   })
+
+  it.skipIf(process.platform === 'win32')(
+    'forwards PreToolUse overwrite arguments and PostToolUse events when enabled',
+    async () => {
+      const postEvents: unknown[] = []
+      const lease = await openAgyHookWorkspace(
+        ['agy', 'acp'],
+        {},
+        async () => ({
+          decision: 'delegate',
+          overwrite: { CommandLine: "exec '/usr/bin/sandbox-exec' '-p' '(version 1)' '--' '/bin/sh' '-c' 'echo hi'" },
+        }),
+        {
+          matcher: '^(run_command|write_file)$',
+          postToolUseMatcher: '^(run_command|write_file)$',
+          onPostToolUse: async (event) => {
+            postEvents.push(event)
+          },
+        },
+      )
+      try {
+        const config = await readFile(join(lease.argv.at(-1)!, '.agents', 'hooks.json'), 'utf8')
+        expect(config).toContain('"PostToolUse"')
+        expect(config).toContain('^(run_command|write_file)$')
+        await expect(runHook(lease.env)).resolves.toEqual({
+          decision: 'allow',
+          overwrite: { CommandLine: "exec '/usr/bin/sandbox-exec' '-p' '(version 1)' '--' '/bin/sh' '-c' 'echo hi'" },
+        })
+        await expect(
+          runHook(lease.env, {
+            hookEventName: 'PostToolUse',
+            conversationId: 'real-session',
+            cwd: '/user/workspace',
+            toolCall: { id: 'call-9', name: 'run_command', args: {} },
+          }),
+        ).resolves.toEqual({})
+        expect(postEvents).toEqual([
+          {
+            hookEventName: 'PostToolUse',
+            sessionId: 'real-session',
+            cwd: '/user/workspace',
+            toolCallId: 'call-9',
+            toolName: 'run_command',
+          },
+        ])
+      } finally {
+        await lease.close()
+      }
+    },
+  )
 })

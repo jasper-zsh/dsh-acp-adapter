@@ -739,6 +739,22 @@ export function ActivityRow(props: {
   return activityRowElement({ ...props, row: full, open, onToggle: toggle })
 }
 
+function planEntryDotState(status: string): StateDotState {
+  if (status === 'completed') return 'done'
+  if (status === 'in_progress') return 'ongoing'
+  if (status === 'failed') return 'error'
+  if (status === 'skipped') return 'warning'
+  return 'idle'
+}
+
+function planEntryStatusKey(status: string): AcpLocaleKey {
+  if (status === 'completed') return 'activity.status.completed'
+  if (status === 'in_progress') return 'activity.status.running'
+  if (status === 'failed') return 'activity.status.failed'
+  if (status === 'skipped') return 'activity.status.skipped'
+  return 'activity.status.pending'
+}
+
 /** Historical ACP plan snapshot. The current plan is also projected into DSH's native todo dock. */
 function planRowElement(
   row: AcpActivityView,
@@ -755,13 +771,23 @@ function planRowElement(
             (item): item is { content: string; status: string } =>
               record(item) &&
               typeof item.content === 'string' &&
-              ['pending', 'in_progress', 'completed'].includes(String(item.status)),
+              ['pending', 'in_progress', 'completed', 'skipped', 'failed'].includes(String(item.status)),
           )
         : []
+  const completedCount = entries.filter((entry) => entry.status === 'completed').length
+  const failedCount = entries.filter((entry) => entry.status === 'failed').length
+  const skippedCount = entries.filter((entry) => entry.status === 'skipped').length
+  const summaryParts = [
+    entries.length > 0 ? `${completedCount}/${entries.length}` : undefined,
+    skippedCount > 0 ? `${skippedCount} ${t('activity.status.skipped')}` : undefined,
+    failedCount > 0 ? `${failedCount} ${t('activity.status.failed')}` : undefined,
+  ].filter((part): part is string => part !== undefined)
+  const title =
+    summaryParts.length > 0 ? `${t('activity.tool.plan')} · ${summaryParts.join(' · ')}` : t('activity.tool.plan')
   return h(
     DisclosureRow,
     {
-      title: t('activity.tool.plan'),
+      title,
       icon: h(StateDot, { state: dotState(row.status) }),
       expandable: entries.length > 0 || row.display?.unavailable !== undefined,
       open,
@@ -779,25 +805,13 @@ function planRowElement(
               h(
                 'span',
                 { className: css.planGlyph, 'aria-hidden': true },
-                h(StateDot, {
-                  state: entry.status === 'completed' ? 'done' : entry.status === 'in_progress' ? 'ongoing' : 'idle',
-                }),
+                h(StateDot, { state: planEntryDotState(entry.status) }),
               ),
               h(
                 'span',
                 { className: css.planContent },
-                h('span', null, entry.content),
-                h(
-                  'span',
-                  { className: css.planStatus },
-                  ` · ${t(
-                    entry.status === 'completed'
-                      ? 'activity.status.completed'
-                      : entry.status === 'in_progress'
-                        ? 'activity.status.running'
-                        : 'activity.status.pending',
-                  )}`,
-                ),
+                h('span', { className: css.planText }, entry.content),
+                h('span', { className: css.planStatus }, ` · ${t(planEntryStatusKey(entry.status))}`),
               ),
             ),
           ),

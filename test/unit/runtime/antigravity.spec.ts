@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type * as acp from '@agentclientprotocol/sdk'
-import { executableOverrideEnvFor, sessionCompatibilityOptions } from '../../../src/agents/compatibility.ts'
+import {
+  executableOverrideEnvFor,
+  excludedBridgeToolsFor,
+  sessionCompatibilityOptions,
+} from '../../../src/agents/compatibility.ts'
 import {
   formatAntigravityAskQuestionResult,
   normalizeAntigravityPresentation,
@@ -9,11 +13,20 @@ import {
 } from '../../../src/host/tools/antigravity.ts'
 import {
   ANTIGRAVITY_DECLARED_TOOL_NAME_MAX,
+  ANTIGRAVITY_EXCLUDED_DSH_TOOLS,
+  ANTIGRAVITY_MANAGED_AGENT_TOOLS,
+  ANTIGRAVITY_PRE_TOOL_GOVERNED_TOOLS,
+  ANTIGRAVITY_PRUNED_PROMPT_SECTIONS,
+  antigravityDeclaredToolName,
   antigravityDeclaredToolNameBudget,
   antigravityDeferredInput,
+  antigravityStepsToPlanEntries,
+  extractAntigravityStepsUpdate,
   isAntigravityInteractionCall,
+  planEntriesToNativeTodos,
 } from '../../../src/agents/antigravity.ts'
 import { createDshToolBridge } from '../../../src/host/tools/bridge.ts'
+import { activitiesForNotification } from '../../../src/host/composition/notification-activities.ts'
 
 describe('antigravity MCP adapter and schema parsing', () => {
   it('fingerprints the executable variable consumed by the confirmed wrapper', () => {
@@ -523,7 +536,8 @@ describe('antigravity MCP adapter and schema parsing', () => {
       expect(byName.has('mcp__hotmail__list-mail-attachments')).toBe(true)
       expect(byName.has(longName)).toBe(false)
       const alias = listed.find((tool) => tool.description.startsWith(`[DSH tool: ${longName}]`))!.name
-      expect(alias).toMatch(/^dsh_x_[0-9a-f]{10,}$/)
+      expect(alias).toBe(antigravityDeclaredToolName(longName, antigravityDeclaredToolNameBudget(serverName)))
+      expect(alias).toMatch(/^mcp__hotmail__[a-z0-9_-]+_[0-9a-f]{6}$/)
       expect(`mcp_${serverName}_${alias}`.length).toBeLessThanOrEqual(ANTIGRAVITY_DECLARED_TOOL_NAME_MAX)
 
       // A native-length Antigravity would reject the unaliased name; ours is declared.
@@ -608,6 +622,169 @@ describe('antigravity MCP adapter and schema parsing', () => {
       const text = await response.text()
       expect(text).toContain(`"name":"${longName}"`)
       expect(text).not.toContain('dsh_x_')
+    })
+
+    it('permanently excludes overlapping DSH tools on Antigravity bridge while preserving web_fetch and other agents', async () => {
+      const owner = new Context()
+      cleanups.push(() => owner.fiber.dispose())
+      const agent = { id: 'agy-filter-agent', inbox: { nextStep: [], nextTurn: [] } }
+      const names = [
+        'read',
+        'read_image',
+        'write',
+        'edit',
+        'apply_patch',
+        'bash',
+        'pwsh',
+        'glob',
+        'grep',
+        'job_list',
+        'job_output',
+        'job_kill',
+        'todo_write',
+        'ask_user_question',
+        'web_search',
+        'web_fetch',
+        'skill',
+        'subagent',
+      ]
+      const definitions = new Map(
+        names.map((name) => [
+          name,
+          { name, description: name, parameters: { type: 'object' as const, properties: {} } },
+        ]),
+      )
+      const tools = {
+        get: (name: string) => definitions.get(name),
+        executable: (name: string) => definitions.get(name),
+      }
+      owner.provide('tools', tools as never)
+      const ctx = {
+        inject: owner.inject.bind(owner),
+        get: (name: string) =>
+          name === 'tools'
+            ? tools
+            : name === 'agents'
+              ? { get: (id: string) => (id === agent.id ? agent : undefined) }
+              : undefined,
+        on: () => () => undefined,
+      } as unknown as Context
+
+      expect(excludedBridgeToolsFor('antigravity')).toBe(ANTIGRAVITY_EXCLUDED_DSH_TOOLS)
+      expect(excludedBridgeToolsFor('claude')).toBeUndefined()
+      expect(excludedBridgeToolsFor('codex')).toBeUndefined()
+
+      const listTools = async (url: string) => {
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        })
+        const text = await response.text()
+        const data =
+          text
+            .split('\n')
+            .filter((line) => line.startsWith('data:'))
+            .map((line) => JSON.parse(line.slice(5).trim()))
+            .find((message) => message.id === 1) ?? JSON.parse(text)
+        return (data.result.tools as Array<{ name: string }>).map((tool) => tool.name)
+      }
+
+      const agyLease = await createDshToolBridge(
+        ctx,
+        agent.id,
+        { mcpCapabilities: { http: true } },
+        'antigravity',
+        [...definitions.values()],
+        undefined,
+        undefined,
+        { serverName: 'dsh' },
+        excludedBridgeToolsFor('antigravity'),
+      )
+      if (agyLease === undefined) throw new Error('Expected Antigravity bridge lease')
+      cleanups.push(() => agyLease.close())
+      expect(await listTools(agyLease.httpEndpoint!.url)).toEqual(['skill', 'subagent', 'web_fetch'])
+
+      const claudeLease = await createDshToolBridge(
+        ctx,
+        agent.id,
+        { mcpCapabilities: { http: true } },
+        'claude',
+        [...definitions.values()],
+        undefined,
+        undefined,
+        undefined,
+        excludedBridgeToolsFor('claude'),
+      )
+      if (claudeLease === undefined) throw new Error('Expected Claude bridge lease')
+      cleanups.push(() => claudeLease.close())
+      expect(await listTools(claudeLease.httpEndpoint!.url)).toEqual([...names].sort())
+    })
+  })
+
+  describe('native governance invariants and 5-state update_steps projection', () => {
+    it('keeps managed tools, excluded DSH tools, pruned sections and governed PreToolUse tools consistent', () => {
+      expect(ANTIGRAVITY_MANAGED_AGENT_TOOLS).not.toContain('call_mcp_tool')
+      expect(ANTIGRAVITY_MANAGED_AGENT_TOOLS).not.toContain('list_resources')
+      expect(ANTIGRAVITY_MANAGED_AGENT_TOOLS).not.toContain('read_resource')
+      for (const governed of ANTIGRAVITY_PRE_TOOL_GOVERNED_TOOLS) {
+        expect(ANTIGRAVITY_MANAGED_AGENT_TOOLS).toContain(governed)
+      }
+      expect(ANTIGRAVITY_EXCLUDED_DSH_TOOLS.has('web_fetch')).toBe(false)
+      expect(ANTIGRAVITY_PRUNED_PROMPT_SECTIONS.has('tool:web_fetch')).toBe(false)
+      expect(ANTIGRAVITY_EXCLUDED_DSH_TOOLS.has('web_search')).toBe(true)
+      expect(ANTIGRAVITY_PRUNED_PROMPT_SECTIONS.has('tool:web_search')).toBe(true)
+    })
+
+    it('normalizes update_steps into 5-state plan activities and 3-state native todos', () => {
+      const steps = [
+        { title: 'Inspect repository', status: 'done' },
+        { title: 'Implement hook policy', status: 'in_progress' },
+        { title: 'Skip manual probe', status: 'skipped' },
+        { title: 'Old migration step', status: 'failed' },
+        { title: 'Verify build', status: 'pending' },
+      ]
+      const extracted = extractAntigravityStepsUpdate({
+        name: 'update_steps',
+        rawInput: { steps },
+      })
+      expect(extracted).toHaveLength(5)
+      const entries = antigravityStepsToPlanEntries(extracted!)
+      expect(entries).toEqual([
+        { content: 'Inspect repository', status: 'completed' },
+        { content: 'Implement hook policy', status: 'in_progress' },
+        { content: 'Skip manual probe', status: 'skipped' },
+        { content: 'Old migration step', status: 'failed' },
+        { content: 'Verify build', status: 'pending' },
+      ])
+      expect(planEntriesToNativeTodos(entries)).toEqual([
+        { content: 'Inspect repository', status: 'completed' },
+        { content: 'Implement hook policy', status: 'in_progress' },
+        { content: '[skipped] Skip manual probe', status: 'completed' },
+        { content: '[failed] Old migration step', status: 'completed' },
+        { content: 'Verify build', status: 'pending' },
+      ])
+
+      const updates = activitiesForNotification(
+        {
+          sessionId: 'acp-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'steps-1',
+            title: 'update_steps',
+            kind: 'other',
+            status: 'completed',
+            rawInput: { steps },
+          },
+        },
+        'fallback-1',
+      )
+      expect(updates).toHaveLength(1)
+      expect(updates[0]).toMatchObject({
+        kind: 'plan',
+        rawDetail: JSON.stringify(entries),
+        display: { plan: entries },
+      })
     })
   })
 })

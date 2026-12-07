@@ -18,6 +18,8 @@ import type { AdapterRegistrationHandle } from '@deepseek-ai/dsh-llm'
 import type { AcpProbeOptions } from '../../protocol/v1/types.ts'
 import { acpAgentIdFromRoute, acpRouteId, retiredAgentReason } from '../../domain/session/agent-config.ts'
 import type { AcpAgentConfig, AcpResolvedAgent } from '../../domain/session/agent-config.ts'
+import { effectiveRuntimeOf } from '../../contract/agent-config.ts'
+import { excludedBridgeToolsFor } from '../../agents/compatibility.ts'
 import { createTeamManagement } from '../teams/management.ts'
 import { ApprovalReviewIntents } from '../subagent/approval-intent.ts'
 import { createApprovalChildrenReader } from '../subagent/approval-children.ts'
@@ -825,8 +827,10 @@ export async function installInstalledProfileRegistry(
                 readToolAdmission,
                 reviewIntents,
                 naming,
+                excludedBridgeToolsFor(wireProfile),
               ),
-            (sessionId, schemas) => toolBridgeKey(ctx, sessionId, schemas),
+            (sessionId, schemas, wireProfile) =>
+              toolBridgeKey(ctx, sessionId, schemas, excludedBridgeToolsFor(wireProfile)),
             controlsChanged,
             ctx[Context.root],
             (sessionId) => resolveQwenTaskJobs(ctx, sessionId),
@@ -893,7 +897,13 @@ export async function installInstalledProfileRegistry(
     registeredKey = key
   }
 
-  installExternalAgentContext(ctx, (provider) => provider !== undefined && ownsProvider(provider))
+  installExternalAgentContext(ctx, (provider) => {
+    if (provider === undefined || !ownsProvider(provider)) return { owned: false }
+    const id = acpAgentIdFromRoute(provider)
+    const config = id === undefined ? undefined : activeAgents[id]
+    const runtime = id !== undefined && config !== undefined ? effectiveRuntimeOf(id, config) : undefined
+    return { owned: true, ...(runtime === undefined ? {} : { runtime }) }
+  })
 
   const onSettingsChange = (): void => {
     // llm-pi-ai precedent: a refused swap (route owned by another adapter

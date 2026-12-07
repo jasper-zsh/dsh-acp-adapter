@@ -1,7 +1,7 @@
 /** Immutable Agent differences. Shared connection, lifecycle and permission
  * owners consume these narrow facts; these modules never own a second client. */
 import type { AcpAgentId, AcpStubAgentConfig } from '../contract/agent-config.ts'
-import { antigravityCompatibility } from './antigravity.ts'
+import { ANTIGRAVITY_EXCLUDED_DSH_TOOLS, antigravityCompatibility } from './antigravity.ts'
 import { claudeCompatibility } from './claude.ts'
 import { isCodeBuddyPeer, codebuddySessionOptions } from './codebuddy.ts'
 import { isAnonymousCodeBuddyLaunch } from '../contract/codebuddy-profile.ts'
@@ -69,6 +69,11 @@ export function sameSwitchableAgent(
 }
 
 export type AcpMcpDeliveryMode = 'acp-session' | 'config-dir'
+
+/** DSH tools permanently omitted from the MCP bridge when the Agent owns those primitives natively. */
+export function excludedBridgeToolsFor(runtime: string | undefined): ReadonlySet<string> | undefined {
+  return runtime === 'antigravity' ? ANTIGRAVITY_EXCLUDED_DSH_TOOLS : undefined
+}
 
 export function sessionCompatibilityOptions(
   runtime: AcpAgentId | undefined,

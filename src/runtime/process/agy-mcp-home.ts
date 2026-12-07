@@ -50,10 +50,17 @@ export interface AgyMcpEndpoint {
   readonly url: string
 }
 
+export interface AgyManagedAgentOptions {
+  readonly name: string
+  readonly tools: readonly string[]
+  readonly systemPrompt?: string
+}
+
 export interface AgyMcpHomeLaunch {
   readonly argv: readonly string[]
   readonly env: Record<string, string>
   readonly mcpDeliveredViaConfig: true
+  readonly systemPromptDeliveredViaConfig?: string
   waitUntilMcpReady(signal?: AbortSignal): Promise<void>
   close(): Promise<void>
 }
@@ -63,6 +70,10 @@ export interface PrepareAgyMcpHomeOptions {
   readonly env: Record<string, string>
   readonly homeDir: string
   readonly endpoint: AgyMcpEndpoint
+  /** Optional DSH-managed custom agent written into `config/agents/<name>/agent.md`. */
+  readonly managedAgent?: AgyManagedAgentOptions
+  /** When true (DSH PreToolUse hook owns permissions), pass `--dangerously-skip-permissions`. */
+  readonly disableNativePermissions?: boolean
   /** Override user home directory (defaults to HOME/USERPROFILE/os.homedir()). */
   readonly userHome?: string
   /** Override platform for testing symlink vs copy behavior. */
@@ -109,6 +120,51 @@ export const AGY_BRIDGE_SERVER_NAME_CANDIDATES: readonly string[] = [
   ...[...SHORT_NAME_ALPHABET].filter((suffix) => suffix !== 's').map((suffix) => `d${suffix}`),
   ...[...SHORT_NAME_ALPHABET],
 ]
+
+function hasExplicitAgentFlag(argv: readonly string[]): boolean {
+  for (let index = 1; index < argv.length; index += 1) {
+    const arg = argv[index]!
+    if (arg === '--') break
+    if (arg === '--agent' || arg.startsWith('--agent=')) return true
+  }
+  return false
+}
+
+function hasDangerouslySkipPermissionsFlag(argv: readonly string[]): boolean {
+  for (let index = 1; index < argv.length; index += 1) {
+    const arg = argv[index]!
+    if (arg === '--') break
+    if (arg === '--dangerously-skip-permissions') return true
+  }
+  return false
+}
+
+function formatManagedAgentMarkdown(agent: AgyManagedAgentOptions): string {
+  const toolLines = agent.tools.map((tool) => `  - ${tool}`).join('\n')
+  const body = (agent.systemPrompt ?? '').trim()
+  return [
+    '---',
+    `name: ${agent.name}`,
+    'description: DSH-managed Antigravity primary agent.',
+    'mainAgent: true',
+    'subagent: false',
+    'tools:',
+    toolLines,
+    '---',
+    ...(body.length > 0 ? [body] : []),
+    '',
+  ].join('\n')
+}
+
+async function writeManagedAgentDefinition(
+  isolatedHomeDir: string,
+  agent: AgyManagedAgentOptions,
+  platform: NodeJS.Platform,
+): Promise<void> {
+  const agentDir = join(isolatedHomeDir, 'config', 'agents', agent.name)
+  await ensureDirectoryPrivate(agentDir, platform)
+  await writeFileAtomically(join(agentDir, 'agent.md'), formatManagedAgentMarkdown(agent), 0o600)
+}
 
 function isGeminiDirFlag(arg: string): boolean {
   const normalized = arg.replaceAll('_', '-')
@@ -403,6 +459,19 @@ export async function prepareAgyMcpHomeLaunch(options: PrepareAgyMcpHomeOptions)
   const userMcpConfig = await readUserMcpConfig(userGeminiDir)
   await writeMergedMcpConfig(isolatedHomeDir, userMcpConfig, endpoint)
 
+  const launchArgv = [...argv, '--gemini-dir', isolatedHomeDir]
+  let systemPromptDeliveredViaConfig: string | undefined
+  if (options.managedAgent !== undefined && !hasExplicitAgentFlag(argv)) {
+    await writeManagedAgentDefinition(isolatedHomeDir, options.managedAgent, platform)
+    launchArgv.push('--agent', options.managedAgent.name)
+    if (options.managedAgent.systemPrompt !== undefined) {
+      systemPromptDeliveredViaConfig = options.managedAgent.systemPrompt
+    }
+  }
+  if (options.disableNativePermissions === true && !hasDangerouslySkipPermissionsFlag(launchArgv)) {
+    launchArgv.push('--dangerously-skip-permissions')
+  }
+
   const spawnedAt = Date.now()
   const serverCacheDir = join(isolatedHomeDir, AGY_APP_DATA_DIR, 'mcp', endpoint.name)
 
@@ -429,9 +498,10 @@ export async function prepareAgyMcpHomeLaunch(options: PrepareAgyMcpHomeOptions)
   }
 
   return {
-    argv: [...argv, '--gemini-dir', isolatedHomeDir],
+    argv: launchArgv,
     env,
     mcpDeliveredViaConfig: true,
+    ...(systemPromptDeliveredViaConfig === undefined ? {} : { systemPromptDeliveredViaConfig }),
     waitUntilMcpReady,
     close,
   }

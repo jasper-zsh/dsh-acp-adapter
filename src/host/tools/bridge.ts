@@ -27,6 +27,7 @@ import { rejectPermissionOnce, withDshTeamPermissionPresentation } from '../../d
 import {
   isAntigravityInteractionCall,
   antigravityDeferredInput,
+  antigravityDeclaredToolName,
   antigravityDeclaredToolNameBudget,
   antigravityToolIdentity,
   antigravityTitledTool,
@@ -384,6 +385,7 @@ function bridgeDefinitions(
   sessionId: string,
   schemas: readonly ToolSchema[] | undefined,
   readAdmission?: ReadStepToolAdmission,
+  excludeTools?: ReadonlySet<string>,
 ) {
   if (schemas === undefined) return undefined
   const agent = ctx.get('agents', false)?.get(sessionId as never)
@@ -402,6 +404,7 @@ function bridgeDefinitions(
   // The selected root owns every callable entry, including PTC's run_code transport.
   for (const name of [...visible.keys()].sort()) {
     if (duplicates.has(name)) continue
+    if (excludeTools?.has(name)) continue
     const definition = currentTool(tools, name, agent)
     if (definition !== undefined && (admission === undefined || admission.toolStep.declares(definition))) {
       definitions.set(name, definition)
@@ -422,8 +425,13 @@ export function createDshToolBridgeKey(readAdmission?: ReadStepToolAdmission) {
     }
     return id
   }
-  return (ctx: Context, sessionId: string, schemas?: readonly ToolSchema[]): unknown => {
-    const bridge = bridgeDefinitions(ctx, sessionId, schemas, readAdmission)
+  return (
+    ctx: Context,
+    sessionId: string,
+    schemas?: readonly ToolSchema[],
+    excludeTools?: ReadonlySet<string>,
+  ): unknown => {
+    const bridge = bridgeDefinitions(ctx, sessionId, schemas, readAdmission, excludeTools)
     return bridge === undefined
       ? undefined
       : JSON.stringify([
@@ -459,6 +467,7 @@ export async function createDshToolBridge(
   readAdmission?: ReadStepToolAdmission,
   reviewIntents?: ApprovalReviewIntents,
   naming?: AcpMcpLeaseNaming,
+  excludeTools?: ReadonlySet<string>,
 ): Promise<AcpMcpLease | undefined> {
   const trace = ctx.get('acpLiveDiagnostics', false)
   const liveDiagnosticTraceEnabled = () => trace?.enabled() === true
@@ -467,7 +476,7 @@ export async function createDshToolBridge(
   const collectLiveDiagnostic = <T>(factory: () => T): T | undefined => trace?.collect(factory)
   const emitLiveDiagnostic = (event: Parameters<LiveDiagnosticTrace['emit']>[0]) => trace?.emit(event)
   const agents = ctx.get('agents', false)
-  const bridge = bridgeDefinitions(ctx, sessionId, schemas, readAdmission)
+  const bridge = bridgeDefinitions(ctx, sessionId, schemas, readAdmission, excludeTools)
   if (bridge === undefined || agents === undefined) return undefined
   const { tools, agent, teamContext, definitions, visible } = bridge
   const hasTeams = teamContext !== undefined
@@ -599,20 +608,17 @@ export async function createDshToolBridge(
       ? antigravityDeclaredToolNameBudget(serverName)
       : undefined
   const aliasedTools = new Map<string, string>()
+  const reservedAliases = new Set<string>(definitions.keys())
   const declaredToolName = (name: string): string => {
     if (toolNameBudget === undefined || name.length <= toolNameBudget) return name
     const existing = aliasedTools.get(name)
     if (existing !== undefined) return existing
-    const digest = createHash('sha256').update(name).digest('hex')
-    // The alias must not collide with a real tool or an earlier alias.
-    for (let length = 10; length <= digest.length; length += 2) {
-      const alias = `dsh_x_${digest.slice(0, length)}`
-      if (!definitions.has(alias) && ![...aliasedTools.values()].includes(alias)) {
-        aliasedTools.set(name, alias)
-        return alias
-      }
+    const alias = antigravityDeclaredToolName(name, toolNameBudget, reservedAliases)
+    if (alias !== name) {
+      aliasedTools.set(name, alias)
+      reservedAliases.add(alias)
     }
-    return name
+    return alias
   }
   const toolOfDeclared = (declared: string): string => {
     if (aliasedTools.size === 0) return declared

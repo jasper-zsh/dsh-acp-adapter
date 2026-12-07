@@ -58,4 +58,13 @@ Antigravity 会话始终通过持久化隔离目录（`<DSH_HOME>/dsh-acp/agy-ho
 
 工具桥通过 `antigravityDeferredInput` 严格校验 `call_mcp_tool` 的 `ServerName`、`ToolName`、`Arguments` 和附加 `_meta`：仅当目标匹配当前会话桥接名且无冲突时才赋予身份、参与权限吊销并展开展示；指向用户其他 MCP 服务器的 `call_mcp_tool` 保持外部原生处理，畸形或冲突包装不回退到已记忆的展示标题。
 
-桥的服务器名在启动前确定：用户 `~/.gemini/config/mcp_config.json` 中没有名为 `dsh` 的服务器时使用短名 `dsh`（声明名为 `mcp_dsh_<tool>`，原生工具名可用满 64 字符）；用户已占用 `dsh` 时按长度从短到长取第一个未被占用的短名（`ds`、`d0`…`d9`、`da`…`dz`、单字符），仅在该文件无法解析或短名全部被占用时改用 `dsh_<6 位 hex>`。名称同时用于 HTTP 服务器和写入的配置，二者不会不一致。`agy` 要求声明名 `mcp_<server>_<tool>` 不超过 64 字符并整条丢弃超长工具；超出预算的工具改以确定性别名 `dsh_x_<哈希>` 列出，描述开头标注原始工具名，调用、权限校验与展示均映射回原始名。该预算只在服务器名已固定时生效，其他 Agent 保持原生工具名。
+桥的服务器名在启动前确定：用户 `~/.gemini/config/mcp_config.json` 中没有名为 `dsh` 的服务器时使用短名 `dsh`（声明名为 `mcp_dsh_<tool>`，原生工具名可用满 64 字符）；用户已占用 `dsh` 时按长度从短到长取第一个未被占用的短名（`ds`、`d0`…`d9`、`da`…`dz`、单字符），仅在该文件无法解析或短名全部被占用时改用 `dsh_<6 位 hex>`。名称同时用于 HTTP 服务器和写入的配置，二者不会不一致。`agy` 要求声明名 `mcp_<server>_<tool>` 不超过 64 字符并整条丢弃超长工具；超出预算的工具改以确定性可读别名 `<前缀>_<6 位 hex>` 列出（描述开头标注原始工具名），同时在 `system-prompt/assemble` 中将超长工具名对齐为同一别名，调用、权限校验与展示均映射回原始名。该预算只在服务器名已固定时生效，其他 Agent 保持原生工具名。
+
+### Antigravity 原生工具治理、系统提示词注入与 5 态计划投影
+
+Antigravity 隔离目录会话默认启用与 DSH 的双向工具治理（无配置开关，不影响其他 ACP Agent）：
+
+1. **托管自定义 Agent 与双向工具裁剪**：隔离目录写入 `config/agents/dsh-acp/agent.md` 并附加 `--agent dsh-acp`（若用户显式传入自定义 `--agent` 则尊重用户配置），保留 8 个 Antigravity 原生工具（`read_file`、`write_file`、`edit_file`、`run_command`、`manage_task`、`search_web`、`update_steps`、`ask_question`）及 `agy` 自动挂载的延迟 MCP 工具，裁剪 `invoke_subagent` / `define_subagent` / `manage_subagents` / `send_message` / `schedule` / `run_workflow` / `swarm` 等多 Agent 与编排内建工具；同时 DSH MCP 桥为 Antigravity 永久排除 15 个重叠工具（`read`、`read_image`、`write`、`edit`、`apply_patch`、`bash`、`pwsh`、`glob`、`grep`、`job_list`、`job_output`、`job_kill`、`todo_write`、`ask_user_question`、`web_search`，保留 `web_fetch`）。
+2. **源头提示词消歧与系统槽位注入**：在 `system-prompt/assemble` 源头裁剪与被排除工具对应的 10 个 `tool:*` 提示词段落，将 `context:file-reference` 中的 `use the read tool` 改写为 `use the read_file tool`，并把组装好的 DSH 系统提示词直接写入 `agent.md` 正文（首轮免在用户消息前重复注入 `Current host instructions`）。
+3. **DSH 统一权限与操作系统沙箱**：启动时传入 `--dangerously-skip-permissions` 关闭 `agy` 自带审批与沙箱，通过会话私有 Unix socket `PreToolUse` / `PostToolUse` hook 统一接管原生工具：优先执行外部 `dsh-acp/pre-tool-policy`，随后按 DSH 当前会话 `sandboxPolicy` 校验 `write_file` / `edit_file` 规范路径（含悬空符号链接逃逸防护）并通过 `ctx.sandbox.confine` 将 `run_command` 包装后经 `PreToolUse` `overwrite.CommandLine` 下发；超出可写根或无可用沙箱时走 DSH `ctx.approval.request` 逐次审批并默认 fail-closed。
+4. **5 态 `update_steps` 计划投影**：Antigravity 的 `update_steps` 工具调用归一化为保留全部 5 种状态（`pending`、`in_progress`、`completed`、`skipped`、`failed`）的 `plan` 活动卡片渲染，并同步投影至 DSH 原生 Todo Dock（`skipped` / `failed` 映射为带 `[skipped]` / `[failed]` 前缀的已完成项以兼容原生 3 态模型）。
