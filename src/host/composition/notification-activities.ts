@@ -1,6 +1,7 @@
 /** Convert ACP notifications into the activity records presented by the Host. */
 
 import path from 'node:path'
+import { antigravityStepsToPlanEntries, extractAntigravityStepsUpdate } from '../../agents/antigravity.ts'
 import type { AcpHostToolControlOutcome } from '../../contract/tool-control-outcome.ts'
 import { redactActivityValue, redactSecretText } from '../../domain/observability/redaction.ts'
 import { activityPresentation, type AcpActivityPresentation } from '../../domain/policy/activity-presentation.ts'
@@ -103,6 +104,39 @@ export function activitiesForNotification(
           ? toolCall.name
           : undefined
     const detail = toolCall ?? update
+    const agySteps = extractAntigravityStepsUpdate({
+      name: detail.name,
+      title: detail.title,
+      rawInput: detail.rawInput,
+    })
+    if (agySteps !== undefined) {
+      const planEntries = antigravityStepsToPlanEntries(agySteps)
+      const display = activityPresentation(planEntries, 'plan')
+      const hasRunning = planEntries.some((entry) => entry.status === 'in_progress')
+      const hasFailed = planEntries.some((entry) => entry.status === 'failed')
+      const allTerminal =
+        planEntries.length > 0 &&
+        planEntries.every(
+          (entry) => entry.status === 'completed' || entry.status === 'skipped' || entry.status === 'failed',
+        )
+      const planStatus: AcpActivityStatus = hasRunning
+        ? 'running'
+        : hasFailed && allTerminal
+          ? 'failed'
+          : allTerminal
+            ? 'completed'
+            : 'running'
+      return [
+        {
+          activityId: 'plan:antigravity-steps',
+          kind: 'plan',
+          status: planStatus,
+          presentation: 'Agent plan',
+          rawDetail: activityRawDetail(planEntries),
+          ...(display === undefined ? {} : { display }),
+        },
+      ]
+    }
     const display = activityPresentation(
       { toolKind: detail.kind, rawInput: detail.rawInput, content: detail.content },
       'tool',

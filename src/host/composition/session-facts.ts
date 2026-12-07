@@ -13,6 +13,7 @@ import {
   type SessionFacts,
   type SessionLike,
 } from '../../domain/session/session-facts.ts'
+import { planEntriesToNativeTodos } from '../../agents/antigravity.ts'
 import { currentModelContextSnapshots } from '../../domain/session/model-context-snapshots.ts'
 
 import { appendPluginRecord } from '@deepseek-ai/dsh-session'
@@ -232,7 +233,7 @@ export function acpSessionView(
     publishPlan: (todos) => {
       // tool-todo is optional. Its projection owns current plan state and the native dock.
       if (ctx.sessionProjections.snapshot(session, new Set(['todos'])).values.todos === undefined) return
-      session.append('todo/write', { todos: [...todos] })
+      session.append('todo/write', { todos: [...planEntriesToNativeTodos(todos)] })
     },
   }
 }

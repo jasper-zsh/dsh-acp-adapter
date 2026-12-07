@@ -78,6 +78,17 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.planText {
+  min-width: 0;
+}
+.planItem[data-status='skipped'] .planText {
+  color: var(--dsw-alias-label-caption);
+  text-decoration: line-through;
+}
+.planItem[data-status='failed'] .planText,
+.planItem[data-status='failed'] .planStatus {
+  color: var(--dsw-alias-status-error, var(--dsw-alias-label-secondary));
+}
 .planStatus {
   display: inline-block;
   margin-inline-start: 8px;

@@ -240,4 +240,70 @@ describe('Antigravity isolated --gemini-dir MCP home', () => {
     expect(merged.mcpServers[AGY_BRIDGE_SERVER_NAME]).toEqual({ serverUrl: 'http://127.0.0.1:40005/x' })
     await launch.close()
   })
+
+  it('writes managed config/agents/dsh-acp/agent.md, passes --agent and --dangerously-skip-permissions, and reports prompt delivery', async () => {
+    const userHome = await makeTempDir('dsh-agy-agent-user-')
+    const isolatedHome = await makeTempDir('dsh-agy-agent-iso-')
+    const systemPrompt = '# DSH Runtime Prompt\nUse DSH subagent and skill tools.'
+    const launch = await prepareAgyMcpHomeLaunch({
+      argv: ['agy', 'acp'],
+      env: { HOME: userHome },
+      homeDir: isolatedHome,
+      endpoint: { name: AGY_BRIDGE_SERVER_NAME, url: 'http://127.0.0.1:40006/agent' },
+      userHome,
+      disableNativePermissions: true,
+      managedAgent: {
+        name: 'dsh-acp',
+        tools: ['read_file', 'write_file', 'edit_file', 'run_command'],
+        systemPrompt,
+      },
+    })
+    expect(launch.argv).toEqual([
+      'agy',
+      'acp',
+      '--gemini-dir',
+      isolatedHome,
+      '--agent',
+      'dsh-acp',
+      '--dangerously-skip-permissions',
+    ])
+    expect(launch.systemPromptDeliveredViaConfig).toBe(systemPrompt)
+    const agentFile = await readFile(join(isolatedHome, 'config', 'agents', 'dsh-acp', 'agent.md'), 'utf8')
+    expect(agentFile).toContain('name: dsh-acp')
+    expect(agentFile).toContain('  - read_file\n  - write_file\n  - edit_file\n  - run_command')
+    expect(agentFile).toContain(systemPrompt)
+    await launch.close()
+  })
+
+  it('respects an explicit user --agent flag without overwriting or claiming config-level prompt delivery', async () => {
+    const userHome = await makeTempDir('dsh-agy-user-agent-home-')
+    const isolatedHome = await makeTempDir('dsh-agy-user-agent-iso-')
+    const launch = await prepareAgyMcpHomeLaunch({
+      argv: ['agy', 'acp', '--agent', 'my-custom'],
+      env: { HOME: userHome },
+      homeDir: isolatedHome,
+      endpoint: { name: AGY_BRIDGE_SERVER_NAME, url: 'http://127.0.0.1:40007/agent' },
+      userHome,
+      disableNativePermissions: true,
+      managedAgent: {
+        name: 'dsh-acp',
+        tools: ['read_file'],
+        systemPrompt: 'DSH system prompt',
+      },
+    })
+    expect(launch.argv).toEqual([
+      'agy',
+      'acp',
+      '--agent',
+      'my-custom',
+      '--gemini-dir',
+      isolatedHome,
+      '--dangerously-skip-permissions',
+    ])
+    expect(launch.systemPromptDeliveredViaConfig).toBeUndefined()
+    await expect(stat(join(isolatedHome, 'config', 'agents', 'dsh-acp', 'agent.md'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
+    await launch.close()
+  })
 })
